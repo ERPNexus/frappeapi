@@ -1,0 +1,212 @@
+# tests/test_uploads.py
+"""Form data and uploaded files: every file is an UploadFile that stays open until the endpoint
+has returned (or, for a Response the endpoint returns, until that response is closed)."""
+
+import io
+import json
+from typing import List, Optional
+
+import frappe
+import pytest
+from conftest import call_route, release  # pytest puts tests/ on sys.path (no __init__.py)
+from fastapi import File, Form, UploadFile
+from werkzeug.wrappers import Response as WerkzeugResponse
+
+from frappeapi import FrappeAPI
+from frappeapi.responses import Response
+
+app = FrappeAPI(title="uploads", fastapi_path_format=True)
+
+
+@app.post("/uploads/one")
+def one(file: UploadFile = File(...)) -> dict:
+	return {
+		"name": file.filename,
+		"type": file.content_type,
+		"size": file.size,
+		"disposition": file.headers.get("content-disposition"),
+		"body": file.file.read().decode(),
+	}
+
+
+@app.post("/uploads/raw")
+def raw(file: bytes = File(...)) -> dict:
+	return {"size": len(file)}
+
+
+@app.post("/uploads/many")
+def many(files: List[UploadFile] = File(...)) -> dict:
+	return {"names": [f.filename for f in files], "bodies": [f.file.read().decode() for f in files]}
+
+
+@app.post("/uploads/many-bytes")
+def many_bytes(files: List[bytes] = File(...)) -> dict:
+	return {"bodies": [f.decode() for f in files]}
+
+
+@app.post("/uploads/optional")
+def optional(note: str = Form(...), file: Optional[UploadFile] = File(None)) -> dict:
+	return {"note": note, "file": file.filename if file else None}
+
+
+@app.post("/uploads/with-count")
+def with_count(count: int = Form(...), file: UploadFile = File(...)) -> dict:
+	return {"count": count}
+
+
+@app.post("/uploads/fails")
+def fails(file: UploadFile = File(...)) -> dict:
+	raise ValueError("boom")
+
+
+@app.post("/uploads/echo")
+def echo(file: UploadFile = File(...)) -> WerkzeugResponse:
+	return WerkzeugResponse(file.file, mimetype="application/octet-stream")  # read when the body is sent
+
+
+@app.post("/uploads/ack")
+def ack(file: UploadFile = File(...)) -> Response:
+	return Response(content=b"ok")
+
+
+@app.post("/uploads/tags")
+def tags(tags: List[str] = Form(...)) -> dict:
+	return {"tags": tags}
+
+
+def _file(body=b"hello", name="a.csv", content_type="text/csv"):
+	return (io.BytesIO(body), name, content_type)
+
+
+def _stored(field="file"):
+	return frappe.local.request.files.getlist(field)
+
+
+def test_upload_is_open_in_the_route():
+	r = call_route(app, "/uploads/one", "POST", {"file": _file()})
+	assert r.status_code == 200, r.get_data()
+	body = json.loads(r.get_data())
+	assert body["name"] == "a.csv"
+	assert body["type"] == "text/csv"
+	assert body["body"] == "hello"
+
+
+def test_large_upload_is_open_in_the_route():
+	big = b"x" * (2 * 1024 * 1024)
+	r = call_route(app, "/uploads/one", "POST", {"file": _file(big, "big.bin", "application/octet-stream")})
+	assert r.status_code == 200, r.get_data()
+	assert len(json.loads(r.get_data())["body"]) == len(big)
+
+
+def test_upload_has_size_and_part_headers():
+	r = call_route(app, "/uploads/one", "POST", {"file": _file(b"12345")})
+	body = json.loads(r.get_data())
+	assert body["size"] == 5
+	assert body["disposition"] == 'form-data; name="file"; filename="a.csv"'
+
+
+def test_arabic_filename():
+	r = call_route(app, "/uploads/one", "POST", {"file": _file(name="أصناف.xlsx")})
+	assert r.status_code == 200, r.get_data()
+	assert json.loads(r.get_data())["name"] == "أصناف.xlsx"
+
+
+def test_content_type_is_none_when_the_part_has_none():
+	multipart = b'--B\r\nContent-Disposition: form-data; name="file"; filename="a.bin"\r\n\r\nhello\r\n--B--\r\n'
+	r = call_route(app, "/uploads/one", "POST", multipart, headers={"Content-Type": "multipart/form-data; boundary=B"})
+	assert r.status_code == 200, r.get_data()
+	body = json.loads(r.get_data())
+	assert body["type"] is None
+	assert body["body"] == "hello"
+
+
+def test_bytes_upload_still_reads():
+	r = call_route(app, "/uploads/raw", "POST", {"file": (io.BytesIO(b"12345"), "a.bin")})
+	assert json.loads(r.get_data()) == {"size": 5}
+
+
+def test_closed_after_the_request():
+	call_route(app, "/uploads/one", "POST", {"file": _file()})
+	assert _stored()[0].stream.closed
+
+
+def test_many_files_in_one_field():
+	r = call_route(app, "/uploads/many", "POST", {"files": [_file(b"1", "a.csv"), _file(b"2", "b.csv")]})
+	assert r.status_code == 200, r.get_data()
+	assert json.loads(r.get_data()) == {"names": ["a.csv", "b.csv"], "bodies": ["1", "2"]}
+	assert all(f.stream.closed for f in _stored("files"))
+
+
+def test_many_files_as_bytes():
+	r = call_route(app, "/uploads/many-bytes", "POST", {"files": [_file(b"1"), _file(b"2")]})
+	assert r.status_code == 200, r.get_data()
+	assert json.loads(r.get_data()) == {"bodies": ["1", "2"]}
+
+
+def test_optional_file_not_sent():
+	r = call_route(app, "/uploads/optional", "POST", {"note": "n"})
+	assert r.status_code == 200, r.get_data()
+	assert json.loads(r.get_data()) == {"note": "n", "file": None}
+
+
+def test_closed_on_422():
+	r = call_route(app, "/uploads/with-count", "POST", {"count": "x", "file": _file()})
+	assert r.status_code == 422
+	assert _stored()[0].stream.closed
+
+
+def test_closed_when_the_endpoint_raises():
+	r = call_route(app, "/uploads/fails", "POST", {"file": _file()})
+	assert r.status_code == 500
+	assert _stored()[0].stream.closed
+
+
+def test_a_returned_response_can_stream_the_upload():
+	r = call_route(app, "/uploads/echo", "POST", {"file": _file(b"streamed")})
+	assert r.get_data() == b"streamed"
+	r.close()
+	assert _stored()[0].stream.closed
+
+
+def test_a_returned_response_closes_the_uploads():
+	r = call_route(app, "/uploads/ack", "POST", {"file": _file()})
+	assert r.get_data() == b"ok"
+	assert not _stored()[0].stream.closed
+	r.close()
+	assert _stored()[0].stream.closed
+
+
+def test_repeated_form_fields():
+	r = call_route(app, "/uploads/tags", "POST", {"tags": ["a", "b"]})
+	assert r.status_code == 200, r.get_data()
+	assert json.loads(r.get_data()) == {"tags": ["a", "b"]}
+
+
+# --- contract app ---
+
+contract_app = FrappeAPI(title="uploads-contract", fastapi_path_format=True, contract_app="uploads_app")
+
+
+@contract_app.post("/uploads-contract/v1/one")
+def contract_one(file: UploadFile = File(...)) -> dict:
+	return {"body": file.file.read().decode()}
+
+
+@pytest.fixture
+def contract_release(monkeypatch):
+	release(
+		monkeypatch,
+		environment="test",
+		clients={"client-app": {"current": "2.4.0", "minimum": "2.3.0"}},
+		enforce_min_versions=True,
+		legacy_codes=False,
+	)
+
+
+def test_contract_app_upload(contract_release):
+	headers = {"X-Client-App": "client-app", "X-Client-Version": "2.4.0", "X-Client-Contract": "2"}
+	r = call_route(contract_app, "/uploads-contract/v1/one", "POST", {"file": _file()}, headers=headers)
+	assert r.status_code == 200, r.get_data()
+	assert json.loads(r.get_data()) == {"body": "hello"}
+	assert r.headers["X-Server-Contract"] == "2"
+	assert _stored()[0].stream.closed

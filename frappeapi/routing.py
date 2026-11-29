@@ -1,5 +1,6 @@
 import dataclasses
 import inspect
+import io
 import json
 from collections import defaultdict
 from contextlib import ExitStack, suppress
@@ -377,16 +378,30 @@ def _form_data(request: WerkzeugRequest, uploads: ExitStack) -> FormData:
 	"""The request's form fields and files as FormData. `uploads` closes every file."""
 	if parse_options_header is None:
 		raise RuntimeError("The `python-multipart` library must be installed to use form parsing.")
-	items: List[Tuple[str, Union[str, StarletteUploadFile]]] = list(request.form.items())
+	items: List[Tuple[str, Union[str, StarletteUploadFile]]] = list(request.form.items(multi=True))
 	for name, storage in request.files.items(multi=True):
 		uploads.callback(storage.close)  # registered first, so nothing below can leave it open
 		upload = UploadFile(
 			file=storage.stream,
+			size=_stream_size(storage.stream),
 			filename=storage.filename,
-			headers=Headers({"content-type": storage.content_type or ""}),
+			# The part's own headers, as Starlette's parser keeps them: werkzeug decoded them as UTF-8,
+			# so encode them back (latin-1 would refuse a non-Latin filename).
+			headers=Headers(raw=[(k.lower().encode(), v.encode()) for k, v in storage.headers.items()]),
 		)
 		items.append((name, upload))
 	return FormData(items)
+
+
+def _stream_size(stream) -> Optional[int]:
+	try:
+		position = stream.tell()
+		stream.seek(0, io.SEEK_END)
+		size = stream.tell()
+		stream.seek(position)
+	except (AttributeError, OSError):  # not seekable
+		return None
+	return size
 
 
 def _json_body(request: WerkzeugRequest) -> Tuple[Optional[Dict[str, Any]], Any]:
@@ -623,9 +638,9 @@ class APIRoute(FastAPIRoute):
 	def _handle_request(self) -> WerkzeugResponse:
 		self._warn_dotted_path_template()
 		request = frappe.request
-		with ExitStack() as uploads:  # closes every uploaded file once the request is answered
+		with ExitStack() as uploads:  # closes the uploaded files, unless a returned Response took them
 			body, body_for_error = self._parse_body(request, uploads)
-			response = self._call_endpoint(request, body, body_for_error)
+			response = self._call_endpoint(request, body, body_for_error, uploads)
 		if response is None:
 			import traceback
 
@@ -671,7 +686,9 @@ class APIRoute(FastAPIRoute):
 				status_code=400, detail=_("There was an error parsing the body or handling files.")
 			) from e
 
-	def _call_endpoint(self, request: WerkzeugRequest, body: Any, body_for_error: Any) -> Optional[WerkzeugResponse]:
+	def _call_endpoint(
+		self, request: WerkzeugRequest, body: Any, body_for_error: Any, uploads: ExitStack
+	) -> Optional[WerkzeugResponse]:
 		with ExitStack() as exit_stack_validation:
 			try:
 				solved_result = parse_and_validate_request(
@@ -685,6 +702,8 @@ class APIRoute(FastAPIRoute):
 					raise RequestValidationError(solved_result.errors, body=body_for_error)
 				raw_response = self.endpoint(**solved_result.values)
 				if isinstance(raw_response, WerkzeugResponse):
+					# Its body may still read an upload (a stream): the files close with the response.
+					raw_response.call_on_close(uploads.pop_all().close)
 					return raw_response
 				return self._serialize(raw_response, solved_result.response)
 			except Exception as exc:
