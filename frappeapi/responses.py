@@ -1,13 +1,20 @@
 import json
 from http import HTTPStatus
-from typing import Any, Optional
+from typing import Any, Optional, Union
 
 from fastapi.encoders import jsonable_encoder
 from werkzeug.wrappers import Response as WerkzeugResponse
 
 
 class Response(WerkzeugResponse):
-	"""FastAPI-style arguments for any body: Response(content=xlsx_bytes, media_type="application/vnd...")."""
+	"""A body that goes out as it is, with FastAPI-style arguments:
+	Response(content=xlsx_bytes, media_type="application/vnd...", headers={"Content-Disposition": ...}).
+
+	content is bytes or str, as in Starlette; a text/* media_type gets "; charset=utf-8".
+	For a streamed or file body, return a werkzeug Response.
+	"""
+
+	media_type: Optional[str] = None
 
 	def __init__(
 		self,
@@ -17,10 +24,21 @@ class Response(WerkzeugResponse):
 		media_type: Optional[str] = None,
 		**kwargs,
 	):
-		super().__init__(response=content, status=status_code, headers=headers, mimetype=media_type, **kwargs)
+		super().__init__(
+			response=self.render(content),
+			status=status_code,
+			headers=headers,
+			mimetype=self.media_type if media_type is None else media_type,
+			**kwargs,
+		)
+
+	def render(self, content: Any) -> Union[str, bytes, bytearray, None]:
+		if content is None or isinstance(content, (str, bytes, bytearray)):
+			return content
+		raise TypeError(f"Response content must be bytes or str, not {type(content).__name__}")
 
 
-class JSONResponse(WerkzeugResponse):
+class JSONResponse(Response):
 	"""
 	A custom Werkzeug Response class for JSON content.
 	"""
@@ -36,28 +54,11 @@ class JSONResponse(WerkzeugResponse):
 		media_type: str = "application/json",
 		**kwargs,
 	):
-		"""
-		Initialize the JSONResponse.
+		# The Content-Type is media_type exactly: no charset is added.
+		super().__init__(content, status_code, headers, media_type, content_type=media_type, **kwargs)
 
-		Args:
-			response: The content to be JSON-encoded.
-			status_code: HTTP status code.
-			headers: Additional headers to include in the response.
-			media_type: The media type to use. If not provided, uses the default_mimetype.
-			content_type: The content type to use. If provided, overrides media_type.
-		"""
-		if content is not None:
-			content = jsonable_encoder(content)
-			content = json.dumps(content)
-
-		super().__init__(
-			response=content,
-			status=status_code,
-			headers=headers,
-			mimetype=media_type,
-			content_type=media_type,
-			**kwargs,
-		)
+	def render(self, content: Any) -> Optional[str]:
+		return None if content is None else json.dumps(jsonable_encoder(content))
 
 	@property
 	def json(self) -> Any:
@@ -71,7 +72,7 @@ class JSONResponse(WerkzeugResponse):
 		self.set_data(json.dumps(encoded_value))
 
 
-class PlainTextResponse(WerkzeugResponse):
+class PlainTextResponse(Response):
 	"""
 	A custom Werkzeug Response class for plain text content.
 	"""
@@ -87,26 +88,11 @@ class PlainTextResponse(WerkzeugResponse):
 		media_type: str = "text/plain",
 		**kwargs,
 	):
-		"""
-		Initialize the PlainTextResponse.
+		# The Content-Type is media_type exactly: no charset is added.
+		super().__init__(content, status_code, headers, media_type, content_type=media_type, **kwargs)
 
-		Args:
-			content: The content to be returned as plain text.
-			status_code: HTTP status code.
-			headers: Additional headers to include in the response.
-			media_type: The media type to use. If not provided, uses the default_mimetype.
-		"""
-		if content is not None and not isinstance(content, str):
-			content = str(content)
-
-		super().__init__(
-			response=content,
-			status=status_code,
-			headers=headers,
-			mimetype=media_type,
-			content_type=media_type,
-			**kwargs,
-		)
+	def render(self, content: Any) -> Optional[str]:
+		return content if content is None or isinstance(content, str) else str(content)
 
 	@property
 	def text(self) -> str:

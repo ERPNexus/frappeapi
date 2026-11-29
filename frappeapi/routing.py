@@ -1,5 +1,6 @@
 import dataclasses
 import inspect
+import io
 import json
 from collections import defaultdict
 from contextlib import ExitStack, suppress
@@ -373,6 +374,79 @@ def set_request_language() -> None:
 			frappe.logger("frappeapi").warning("Accept-Language ignored", exc_info=True)
 
 
+def _form_data(request: WerkzeugRequest, uploads: ExitStack) -> FormData:
+	"""The request's form fields and files as FormData. `uploads` closes every file."""
+	if parse_options_header is None:
+		raise RuntimeError("The `python-multipart` library must be installed to use form parsing.")
+	items: List[Tuple[str, Union[str, StarletteUploadFile]]] = list(request.form.items(multi=True))
+	for name, storage in request.files.items(multi=True):
+		uploads.callback(storage.close)  # registered first, so nothing below can leave it open
+		upload = UploadFile(
+			file=storage.stream,
+			size=_stream_size(storage.stream),
+			filename=storage.filename,
+			# The part's own headers, as Starlette's parser keeps them: werkzeug decoded them as UTF-8,
+			# so encode them back (latin-1 would refuse a non-Latin filename).
+			headers=Headers(raw=[(k.lower().encode(), v.encode()) for k, v in storage.headers.items()]),
+		)
+		items.append((name, upload))
+	return FormData(items)
+
+
+def _stream_size(stream) -> Optional[int]:
+	try:
+		position = stream.tell()
+		stream.seek(0, io.SEEK_END)
+		size = stream.tell()
+		stream.seek(position)
+	except (AttributeError, OSError):  # not seekable
+		return None
+	return size
+
+
+def _json_body(request: WerkzeugRequest) -> Tuple[Optional[Dict[str, Any]], Any]:
+	"""(the body if it is a JSON object, else None; the body to report in a RequestValidationError)."""
+	body_bytes = request.get_data()
+	if not body_bytes:
+		return None, body_bytes
+	try:
+		parsed: Optional[Dict[str, Any]] = None
+		content_type_value = request.headers.get("content-type", "")
+		if not content_type_value:
+			_json_val = request.get_json(silent=True)
+			if isinstance(_json_val, dict):
+				parsed = cast(Dict[str, Any], _json_val)
+		else:
+			import email.message
+
+			message = email.message.Message()
+			message["content-type"] = content_type_value
+			if message.get_content_maintype() == "application":
+				subtype = message.get_content_subtype()
+				if subtype == "json" or subtype.endswith("+json"):
+					_json_val = request.get_json(silent=True)
+					if isinstance(_json_val, dict):
+						parsed = cast(Dict[str, Any], _json_val)
+	except json.JSONDecodeError as e:
+		try:
+			body_for_error: Any = body_bytes.decode()
+		except UnicodeDecodeError:
+			body_for_error = body_bytes
+		raise RequestValidationError(
+			[
+				{
+					"type": "json_invalid",
+					"loc": ("body", e.pos),
+					"msg": "JSON decode error",
+					"input": {},
+					"ctx": {"error": e.msg},
+				}
+			],
+			body=body_for_error,
+		) from e
+	return parsed, body_bytes if parsed is None else parsed
+
+
 class APIRoute(FastAPIRoute):
 	contract_app: Optional[str] = None
 
@@ -550,26 +624,33 @@ class APIRoute(FastAPIRoute):
 		# First, so _() in the route, in contract.run (426) and in every error handler uses it.
 		set_request_language()
 		if not self.contract_app:
-			response = self._handle_request(*args, **kwargs)
+			response = self._handle_request()
 		else:
 			from frappeapi import contract
 
-			response = contract.run(
-				self.contract_app, lambda: self._handle_request(*args, **kwargs), self.exception_handlers
-			)
+			response = contract.run(self.contract_app, self._handle_request, self.exception_handlers)
 		# The body depends on Accept-Language: caches must not serve one user's language to another.
 		# HeaderSet.add appends to an existing Vary (case-insensitive, no duplicates).
 		if isinstance(response, WerkzeugResponse):
 			response.vary.add("Accept-Language")
 		return response
 
-	def _handle_request(self, *args, **kwargs) -> WerkzeugResponse:
-		with ExitStack() as file_stack_form_files:  # uploaded files stay open until the endpoint returns
-			return self._handle_request_with_files(file_stack_form_files, *args, **kwargs)
+	def _handle_request(self) -> WerkzeugResponse:
+		self._warn_dotted_path_template()
+		request = frappe.request
+		with ExitStack() as uploads:  # closes the uploaded files, unless a returned Response took them
+			body, body_for_error = self._parse_body(request, uploads)
+			response = self._call_endpoint(request, body, body_for_error, uploads)
+		if response is None:
+			import traceback
 
-	def _handle_request_with_files(self, file_stack_form_files: ExitStack, *args, **kwargs) -> WerkzeugResponse:
-		# Runtime warning if a dotted path is called for an endpoint that was
-		# defined with FastAPI-style path parameters when fastapi_path_format is False.
+			traceback.print_stack()
+			traceback.print_exception(FrappeAPIError("No response object was returned."))
+			return PlainTextResponse(content=_("Internal server error"), status_code=500)
+		return response
+
+	def _warn_dotted_path_template(self) -> None:
+		"""A dotted path call cannot fill the path parameters of a FastAPI-style path template."""
 		if (
 			not self.fastapi_path_format_flag
 			and self.user_defined_fastapi_path_segment
@@ -585,236 +666,99 @@ class APIRoute(FastAPIRoute):
 				f"are not available for dotted path calls. "
 				f"Support for path parameters in dotted paths is planned.",
 				UserWarning,
-				stacklevel=2,  # Try to point to the caller of handle_request
+				stacklevel=4,  # the caller of handle_request
 			)
 
-		request = frappe.request
-		is_body_form = self.body_field and isinstance(self.body_field.field_info, params.Form)
-
-		parsed_structured_body: Optional[Union[Dict[str, Any], FormData]] = None
-		body_for_request_validation_error: Any = None
-		actual_body_bytes: Optional[bytes] = None
-
+	def _parse_body(self, request: WerkzeugRequest, uploads: ExitStack) -> Tuple[Any, Any]:
+		"""(body to validate, body to report in a RequestValidationError). Raises HTTPException(400)
+		for a body that cannot be read."""
+		if not self.body_field:
+			return None, None
 		try:
-			if self.body_field:
-				if is_body_form:
-					if True:  # files are closed by file_stack_form_files, after the endpoint
-						assert (
-							parse_options_header is not None
-						), "The `python-multipart` library must be installed to use form parsing."
-
-						# items of FormData
-						_items: list[tuple[str, str | StarletteUploadFile]] = []
-
-						# Add form fields
-						if request.form:
-							for key, value in request.form.items():
-								_items.append((key, value))
-
-						# Add file fields. Every file stays open until the endpoint has returned (the
-						# caller's stack closes it), so a route reads an UploadFile, small or large.
-						if request.files:
-							for field_name, fileobj in request.files.items(multi=True):
-								if not hasattr(fileobj, "read"):
-									raise HTTPException(
-										status_code=400,
-										detail=_("Cannot process the uploaded file for field '{0}'.").format(
-											field_name
-										),
-									)
-								_items.append(
-									(
-										field_name,
-										UploadFile(
-											file=fileobj.stream,
-											filename=fileobj.filename,
-											headers=Headers({"content-type": fileobj.content_type or ""}),
-										),
-									)
-								)
-								file_stack_form_files.callback(fileobj.close)
-						parsed_structured_body = FormData(_items)
-						body_for_request_validation_error = parsed_structured_body
-				else:  # Not form, must be other type of body (e.g. JSON)
-					actual_body_bytes = request.get_data()
-					body_for_request_validation_error = actual_body_bytes
-					if actual_body_bytes:
-						json_parsed_dict: Optional[Dict[str, Any]] = None
-						content_type_value = request.headers.get("content-type", "")
-						if not content_type_value:
-							_json_val = request.get_json(silent=True)
-							if isinstance(_json_val, dict):
-								json_parsed_dict = cast(Dict[str, Any], _json_val)
-						else:
-							import email.message
-
-							message = email.message.Message()
-							message["content-type"] = content_type_value
-							if message.get_content_maintype() == "application":
-								subtype = message.get_content_subtype()
-								if subtype == "json" or subtype.endswith("+json"):
-									_json_val = request.get_json(silent=True)
-									if isinstance(_json_val, dict):
-										json_parsed_dict = cast(Dict[str, Any], _json_val)
-						parsed_structured_body = json_parsed_dict
-						if json_parsed_dict is not None:
-							body_for_request_validation_error = json_parsed_dict
-
-		except json.JSONDecodeError as e:
-			body_for_error = e.doc
-			if actual_body_bytes is not None:
-				try:
-					body_for_error = actual_body_bytes.decode()
-				except UnicodeDecodeError:
-					body_for_error = actual_body_bytes
-			validation_error = RequestValidationError(
-				[
-					{
-						"type": "json_invalid",
-						"loc": ("body", e.pos),
-						"msg": "JSON decode error",
-						"input": {},
-						"ctx": {"error": e.msg},
-					}
-				],
-				body=body_for_error,
-			)
-			raise validation_error from e
-		except HTTPException:
+			if isinstance(self.body_field.field_info, params.Form):
+				form = _form_data(request, uploads)
+				return form, form
+			return _json_body(request)
+		except (HTTPException, RequestValidationError):
 			raise
 		except Exception as e:
-			http_error = HTTPException(
+			raise HTTPException(
 				status_code=400, detail=_("There was an error parsing the body or handling files.")
-			)
-			raise http_error from e
+			) from e
 
+	def _call_endpoint(
+		self, request: WerkzeugRequest, body: Any, body_for_error: Any, uploads: ExitStack
+	) -> Optional[WerkzeugResponse]:
 		with ExitStack() as exit_stack_validation:
 			try:
 				solved_result = parse_and_validate_request(
 					request=request,
 					dependant=self.dependant,
-					body=parsed_structured_body,
+					body=body,
 					exit_stack=exit_stack_validation,
 					embed_body_fields=self._embed_body_fields,
 				)
-				errors_validation = solved_result.errors
-				if not errors_validation:
-					request_data = solved_result.values
-					raw_response = self.endpoint(**request_data)
-
-					if isinstance(raw_response, WerkzeugResponse):
-						response = raw_response
-					else:
-						response_args: Dict[str, Any] = {}
-						current_status_code = (
-							self.status_code if self.status_code else solved_result.response.status_code
-						)
-						if current_status_code is not None:
-							response_args["status_code"] = current_status_code
-						# the sub-response starts at 200: only a dependency that changed it overrides the route's
-						# own status_code. ponytail: a dependency setting exactly 200 cannot override a route's 202.
-						if solved_result.response.status_code != 200:
-							response_args["status_code"] = solved_result.response.status_code
-
-						content = serialize_response(
-							field=self.secure_cloned_response_field,
-							response_content=raw_response,
-							include=self.response_model_include,
-							exclude=self.response_model_exclude,
-							by_alias=self.response_model_by_alias,
-							exclude_unset=self.response_model_exclude_unset,
-							exclude_defaults=self.response_model_exclude_defaults,
-							exclude_none=self.response_model_exclude_none,
-						)
-
-						if isinstance(self.response_class, DefaultPlaceholder):
-							actual_response_class = self.response_class.value
-						else:
-							actual_response_class = self.response_class
-
-						response = actual_response_class(content, **response_args)
-						if not is_body_allowed_for_status_code(response.status_code):
-							response.data = b""
-
-						for key, value in solved_result.response.headers.items():
-							if key not in response.headers:
-								response.headers.add(key, value)
-				if errors_validation:
-					validation_error = RequestValidationError(errors_validation, body=body_for_request_validation_error)
-					raise validation_error
-			except RequestValidationError as exc:
-				if self.exception_handlers.get(RequestValidationError):
-					response = self.exception_handlers[RequestValidationError](request, exc)
-				else:
-					response = request_validation_exception_handler(request, exc)
-
-			except ResponseValidationError as exc:
-				if self.exception_handlers.get(ResponseValidationError):
-					response = self.exception_handlers[ResponseValidationError](request, exc)
-				else:
-					response = response_validation_exception_handler(request, exc)
-			except HTTPException as exc:
-				if self.exception_handlers.get(HTTPException):
-					response = self.exception_handlers[HTTPException](request, exc)
-				else:
-					response = http_exception_handler(request, exc)
+				if solved_result.errors:
+					raise RequestValidationError(solved_result.errors, body=body_for_error)
+				raw_response = self.endpoint(**solved_result.values)
+				if isinstance(raw_response, WerkzeugResponse):
+					# Its body may still read an upload (a stream): the files close with the response.
+					raw_response.call_on_close(uploads.pop_all().close)
+					return raw_response
+				return self._serialize(raw_response, solved_result.response)
 			except Exception as exc:
-				# If any other exception is raised, return a 500 response.
-				# First check if there is a custom exception handler for this exception.
-				# If not, return a 500 response with the exception details.
-				# Subress the exception details to avoid exposing sensitive information.
-				handler = self.exception_handlers.get(type(exc))
-				if not handler:
-					from frappeapi.errors import ApiError
+				return self._error_response(request, exc)
 
-					# MRO fallback: ApiError subclasses everywhere; any exception in a contract app
-					# (e.g. a frappe.ValidationError subclass first imported mid-request).
-					# Opt-out apps keep the exact-type lookup, so their responses are unchanged.
-					if isinstance(exc, ApiError) or self.contract_app:
-						handlers = self.exception_handlers
-						handler = next((handlers[c] for c in type(exc).__mro__ if handlers.get(c)), None)
-				if handler:
-					response = handler(request, exc)
-				else:
-					response = JSONResponse(content={"detail": repr(exc)}, status_code=500)
-			else:
-				# The else block will run only if no exception is raised in the try block
-				# So no need to handle anything here. Let Frappe handle DB sync.
-				pass
-			finally:
-				# https://docs.python.org/3/tutorial/errors.html#defining-clean-up-actions
+	def _serialize(self, raw_response: Any, sub_response: WerkzeugResponse) -> WerkzeugResponse:
+		content = serialize_response(
+			field=self.secure_cloned_response_field,
+			response_content=raw_response,
+			include=self.response_model_include,
+			exclude=self.response_model_exclude,
+			by_alias=self.response_model_by_alias,
+			exclude_unset=self.response_model_exclude_unset,
+			exclude_defaults=self.response_model_exclude_defaults,
+			exclude_none=self.response_model_exclude_none,
+		)
 
-				# > - If an exception occurs during execution of the try clause,
-				# the exception may be handled by an except clause.
-				# > - If the exception is not handled by an except clause,
-				# the exception is re-raised after the finally clause has been executed.
-				# > - An exception could occur during execution of an except or else clause.
-				# Again, the exception is re-raised after the finally clause has been executed.
-				# > If the finally clause executes a break, continue or return statement,
-				# exceptions are not re-raised.
-				# > If the try statement reaches a break, continue or return statement,
-				# the finally clause will execute just prior to the break, continue or return statement's execution.
-				# > If a finally clause includes a return statement,
-				# the returned value will be the one from the finally clause's return statement,
-				# not the value from the try clause's return statement.
-				pass
+		if isinstance(self.response_class, DefaultPlaceholder):
+			actual_response_class = self.response_class.value
+		else:
+			actual_response_class = self.response_class
 
-		# TODO:
-		# Avoid the error from bubbling up to the user.
-		# If there's a FrappeAPIError, return a 500 response with the 'Internal server error' message.
-		# And print the traceback to the console for debugging.
-		try:
-			if response is None:
-				raise FrappeAPIError("No response object was returned.")
-		except FrappeAPIError:
-			import traceback
+		# Nothing sets a status on sub_response (dependencies are not solved), so the route's own counts.
+		response = actual_response_class(content, status_code=self.status_code or 200)
+		if not is_body_allowed_for_status_code(response.status_code):
+			response.data = b""
 
-			traceback.print_stack()
-			traceback.print_exc()
-
-			return PlainTextResponse(content=_("Internal server error"), status_code=500)
-
+		for key, value in sub_response.headers.items():
+			if key not in response.headers:
+				response.headers.add(key, value)
 		return response
+
+	def _error_response(self, request: WerkzeugRequest, exc: Exception) -> Optional[WerkzeugResponse]:
+		"""The app's handler for exc, else the default one; anything unhandled is a 500."""
+		for cls, default in (
+			(RequestValidationError, request_validation_exception_handler),
+			(ResponseValidationError, response_validation_exception_handler),
+			(HTTPException, http_exception_handler),
+		):
+			if isinstance(exc, cls):
+				return (self.exception_handlers.get(cls) or default)(request, exc)
+		handler = self.exception_handlers.get(type(exc))
+		if not handler:
+			from frappeapi.errors import ApiError
+
+			# MRO fallback: ApiError subclasses everywhere; any exception in a contract app
+			# (e.g. a frappe.ValidationError subclass first imported mid-request).
+			# Opt-out apps keep the exact-type lookup, so their responses are unchanged.
+			if isinstance(exc, ApiError) or self.contract_app:
+				handlers = self.exception_handlers
+				handler = next((handlers[c] for c in type(exc).__mro__ if handlers.get(c)), None)
+		if handler:
+			return handler(request, exc)
+		# Unhandled: a 500.
+		return JSONResponse(content={"detail": repr(exc)}, status_code=500)
 
 	def __repr__(self) -> str:
 		class_name = self.__class__.__name__

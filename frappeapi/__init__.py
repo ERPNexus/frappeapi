@@ -21,7 +21,7 @@ import fastapi.openapi.utils as _utils
 _utils.lenient_issubclass = _patched_lenient
 
 # --- 2. Now FastAPI can use the patched version ---
-__version__ = "0.6.1"
+__version__ = "0.6.2"
 
 from fastapi.datastructures import UploadFile  # noqa: F401
 from fastapi.params import (
@@ -37,6 +37,7 @@ from frappeapi.applications import FrappeAPI  # noqa: F401
 
 # quick re‑export for power users
 from frappeapi.fast_routes import DELETE, GET, HEAD, OPTIONS, PATCH, POST, PUT  # noqa: F401
+from frappeapi.responses import Response  # noqa: E402, F401
 
 
 def get_detected_frappe_version():

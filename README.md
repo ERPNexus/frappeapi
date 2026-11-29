@@ -37,6 +37,21 @@ Every `FrappeAPI` route, logged-in or Guest, sets `frappe.local.lang` from the r
 - Browsers send this header automatically, so a desk user calling a FrappeAPI route gets the browser's language rather than their User language.
 - Every FrappeAPI response carries `Vary: Accept-Language`, appended to any `Vary` already set, so shared caches keep the languages apart.
 
+## Changes in 0.6.2
+
+- `responses.Response` is the base of `JSONResponse` and `PlainTextResponse`, has `media_type = None` (so `response_class=Response` works with `openapi()`), and is exported as `frappeapi.Response`. Its `content` is bytes or str, as in Starlette; anything else raises `TypeError` (a dict used to become its keys). For a streamed or file body, return a werkzeug `Response`.
+- `Response(response=..., status=...)` (werkzeug's arguments) now raises `TypeError`: in 0.6.0 `frappeapi.responses.Response` was werkzeug's own class. Use `content=` and `status_code=`, or import werkzeug's `Response`.
+- Repeated form fields are all kept: `tags: List[str] = Form()` with `tags=a&tags=b` gives `["a", "b"]` (it gave `["a"]`). A single-value field sent twice gets the last value, as in FastAPI (it got the first).
+- An `UploadFile` has its `size`, the part's own headers (not only `Content-Type`), and `content_type` `None` when the part sends none (it was `""`).
+- When a route returns a `Response`, its uploads close when that response is closed, so its body can stream an upload. Otherwise they close when the route returns, errors included.
+- A serialized response's status is the route's `status_code`, else 200; a returned `Response` keeps its own.
+
+## Changes in 0.6.1
+
+- Every uploaded file reaches the route as an open `UploadFile`, whatever its size; `bytes = File()` still gets the content. Files close after the route returns. (0.6.0 read files up to 1 MB into memory and closed the larger ones before the route ran.)
+- A route's `status_code` (for example `202`) is used for its response.
+- `responses.Response(content=..., media_type=..., headers=...)` sends a body as it is, such as a file download.
+
 ## Changes in 0.6.0
 
 - User-visible messages in frappeapi are wrapped in `_()` and translatable.
@@ -281,11 +296,11 @@ def create_user_profile(
 
 ### File Uploads
 
-Small files (in-memory):
+Every uploaded file reaches the route open, whatever its size. Take it as `bytes` for the content, or as `UploadFile` for the file and its metadata:
 
 ```python
-from typing import Annotated
-from frappeapi import File, Form
+from typing import Annotated, List
+from frappeapi import File, Form, UploadFile
 
 @app.post()
 def upload_document(
@@ -293,20 +308,37 @@ def upload_document(
     description: Annotated[str | None, Form()] = None
 ):
     return {"file_size": len(file), "description": description}
-```
-
-Large files (streamed):
-
-```python
-from frappeapi import UploadFile
 
 @app.post()
-def upload_large_file(file: UploadFile):
+def upload_sheet(file: UploadFile, attachments: Annotated[List[UploadFile], File()] = []):
     return {
         "filename": file.filename,
-        "content_type": file.content_type
+        "content_type": file.content_type,  # None when the part sends none
+        "size": file.size,
+        "first_line": file.file.readline().decode(),
+        "attachments": [a.filename for a in attachments],
     }
 ```
+
+`Optional[UploadFile] = File(None)` is `None` when the file is not sent. Files close when the route returns, or, when the route returns a `Response`, when that response is closed.
+
+### Responses
+
+A route's return value is serialized to JSON with its `status_code`. Return a `Response` to send a body as it is:
+
+```python
+from frappeapi import Response
+
+@app.get()
+def export_items() -> Response:
+    return Response(
+        content=xlsx_bytes,  # bytes or str
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": 'attachment; filename="items.xlsx"'},
+    )
+```
+
+`JSONResponse` and `PlainTextResponse` (in `frappeapi.responses`) subclass `Response`. A returned `Response` keeps its own status. For a streamed or file body, return a werkzeug `Response`.
 
 ### Response Models
 
@@ -505,10 +537,10 @@ FrappeAPI follows FastAPI's interface. For detailed information, see [FastAPI's 
 
 ### File Uploads
 
-- [x] Small files with `File()`
-- [x] Large files with `UploadFile`
-- [ ] Optional file uploads
-- [ ] Multiple file uploads
+- [x] Files as `bytes` with `File()`
+- [x] Files as `UploadFile`
+- [x] Optional file uploads
+- [x] Multiple file uploads
 
 ### Error Handling
 

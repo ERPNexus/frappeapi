@@ -567,11 +567,11 @@ def create_user_profile(
 
 ## File Uploads
 
-FrappeAPI provides two approaches for handling file uploads, optimized for different use cases:
+Every uploaded file reaches the route open, whatever its size.
 
-### 1. Small Files (In-Memory)
+### 1. File Content as Bytes
 
-For small files, use `File()` which loads the entire file into memory:
+Use `bytes` with `File()` to get the whole content:
 
 ```python
 from typing import Annotated
@@ -582,43 +582,40 @@ def upload_document(
     file: Annotated[bytes, File()],
     description: Annotated[str | None, Form()] = None
 ):
-    content = len(file)  # File content is available as bytes
     return {
-        "file_size": content,
+        "file_size": len(file),
         "description": description
     }
 # POST https://example.com/api/method/my_app.api.v1.upload_document
 # Content-Type: multipart/form-data
 # Form Data:
-#   file=@small_doc.pdf
-#   description=Small document
+#   file=@doc.pdf
+#   description=A document
 ```
 
-### 2. Large Files (Streamed)
+### 2. UploadFile
 
-For large files, use `UploadFile` which streams the file and provides more metadata:
+Use `UploadFile` to read the file in chunks and get its metadata:
 
 ```python
-from frappeapi import UploadFile
+from typing import Annotated
+from frappeapi import Form, UploadFile
 
 @app.post()
 def upload_large_file(
     file: UploadFile,
     chunk_size: Annotated[int, Form()] = 8192
 ):
-    # Access file metadata
-    file_info = {
-        "filename": file.filename,
-        "content_type": file.content_type,
-        "size": 0
-    }
-    
-    # Access the raw Python file object for non-async operations
+    total = 0
     while chunk := file.file.read(chunk_size):
-        file_info["size"] += len(chunk)
+        total += len(chunk)
         # Process chunk here...
-    
-    return file_info
+    return {
+        "filename": file.filename,
+        "content_type": file.content_type,  # None when the part sends none
+        "size": file.size,  # also known before reading
+        "read": total,
+    }
 # POST https://example.com/api/method/my_app.api.v1.upload_large_file
 # Content-Type: multipart/form-data
 # Form Data:
@@ -626,7 +623,50 @@ def upload_large_file(
 #   chunk_size=8192
 ```
 
-Note: Optional file uploads, multiple file uploads, and multiple `UploadFile` fields are not yet supported.
+`file.headers` holds the part's own headers (`content-disposition`, `content-type`).
+
+### 3. Optional and Multiple Files
+
+```python
+from typing import Annotated, List, Optional
+from frappeapi import File, Form, UploadFile
+
+@app.post()
+def upload_photos(
+    photos: Annotated[List[UploadFile], File()],
+    cover: Optional[UploadFile] = File(None),  # None when not sent
+    tags: Annotated[List[str], Form()] = [],  # tags=a&tags=b gives ["a", "b"]
+):
+    return {
+        "photos": [p.filename for p in photos],
+        "cover": cover.filename if cover else None,
+        "tags": tags,
+    }
+```
+
+`List[bytes]` works the same way.
+
+### 4. When Files Close
+
+Files close when the route returns, errors included. When the route returns a `Response`, they close when that response is closed, so its body can still read an upload.
+
+## Sending a Body As It Is
+
+Return a `Response` to skip JSON serialization, for example for a file download:
+
+```python
+from frappeapi import Response
+
+@app.get()
+def export_items() -> Response:
+    return Response(
+        content=xlsx_bytes,  # bytes or str; anything else raises TypeError
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": 'attachment; filename="items.xlsx"'},
+    )
+```
+
+A returned `Response` keeps its own status; the route's `status_code` applies to serialized return values. `JSONResponse` and `PlainTextResponse` (in `frappeapi.responses`) subclass `Response`, and `response_class=Response` is accepted. For a streamed or file body, return a werkzeug `Response`.
 
 ## Response Models and Return Types
 
