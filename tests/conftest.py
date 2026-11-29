@@ -48,3 +48,14 @@ def redis_up() -> bool:
 
 def release(monkeypatch, **cfg):
 	monkeypatch.setitem(frappe.local.conf, "frappeapi_release", cfg)
+
+
+def call_route(app, path, method="GET", data=None, headers=None):
+	"""Run app's route for path (fastapi_path_format) on a werkzeug test request, as Frappe would."""
+	from werkzeug.test import EnvironBuilder
+
+	route = next(r for r in app.router.routes if r.user_defined_fastapi_path_segment == path)
+	frappe.local.request = EnvironBuilder(path="/api" + path, method=method, data=data, headers=headers).get_request()
+	frappe.local.request.path_params = {}
+	frappe.local.form_dict = frappe._dict()
+	return route.handle_request()

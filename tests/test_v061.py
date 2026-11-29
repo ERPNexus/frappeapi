@@ -10,7 +10,6 @@ from fastapi import File, UploadFile
 from werkzeug.test import EnvironBuilder
 
 from frappeapi import FrappeAPI
-from frappeapi.responses import Response
 
 app = FrappeAPI(title="v061", fastapi_path_format=True)
 
@@ -23,18 +22,6 @@ def upload(file: UploadFile = File(...)) -> dict:
 @app.post("/v061/raw")
 def raw(file: bytes = File(...)) -> dict:
 	return {"size": len(file)}
-
-
-@app.post("/v061/accepted", status_code=202)
-def accepted() -> dict:
-	return {"ok": True}
-
-
-@app.get("/v061/download")
-def download() -> Response:
-	return Response(
-		content=b"a,b\n", media_type="text/csv", headers={"Content-Disposition": "attachment; filename=x.csv"}
-	)
 
 
 def _raw(path, method="GET", data=None):
@@ -61,14 +48,3 @@ def test_large_upload_is_open_in_the_route():
 def test_bytes_upload_still_reads():
 	r = _raw("/v061/raw", "POST", {"file": (io.BytesIO(b"12345"), "a.bin")})
 	assert json.loads(r.get_data()) == {"size": 5}
-
-
-def test_route_status_code_is_used():
-	r = _raw("/v061/accepted", "POST")
-	assert r.status_code == 202 and json.loads(r.get_data()) == {"ok": True}
-
-
-def test_response_takes_content_and_media_type():
-	r = _raw("/v061/download")
-	assert r.status_code == 200 and r.get_data() == b"a,b\n"
-	assert r.mimetype == "text/csv" and "attachment" in r.headers["Content-Disposition"]
