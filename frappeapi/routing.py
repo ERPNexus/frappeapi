@@ -564,6 +564,10 @@ class APIRoute(FastAPIRoute):
 		return response
 
 	def _handle_request(self, *args, **kwargs) -> WerkzeugResponse:
+		with ExitStack() as file_stack_form_files:  # uploaded files stay open until the endpoint returns
+			return self._handle_request_with_files(file_stack_form_files, *args, **kwargs)
+
+	def _handle_request_with_files(self, file_stack_form_files: ExitStack, *args, **kwargs) -> WerkzeugResponse:
 		# Runtime warning if a dotted path is called for an endpoint that was
 		# defined with FastAPI-style path parameters when fastapi_path_format is False.
 		if (
@@ -584,7 +588,6 @@ class APIRoute(FastAPIRoute):
 				stacklevel=2,  # Try to point to the caller of handle_request
 			)
 
-		MAX_IN_MEMORY_FILE_SIZE = 1 * 1024 * 1024  # 1MB # noqa: N806
 		request = frappe.request
 		is_body_form = self.body_field and isinstance(self.body_field.field_info, params.Form)
 
@@ -595,18 +598,10 @@ class APIRoute(FastAPIRoute):
 		try:
 			if self.body_field:
 				if is_body_form:
-					with ExitStack() as file_stack_form_files:
+					if True:  # files are closed by file_stack_form_files, after the endpoint
 						assert (
 							parse_options_header is not None
 						), "The `python-multipart` library must be installed to use form parsing."
-
-						# Convert werkzeug headers to starlette headers
-						headers_dict = defaultdict(list)
-						for key, value in request.headers.items():
-							headers_dict[key].append(value)
-
-						combined_headers = {key: ", ".join(values) for key, values in headers_dict.items()}
-						request_headers = Headers(combined_headers)
 
 						# items of FormData
 						_items: list[tuple[str, str | StarletteUploadFile]] = []
@@ -616,47 +611,28 @@ class APIRoute(FastAPIRoute):
 							for key, value in request.form.items():
 								_items.append((key, value))
 
-						# Add and manage file fields
+						# Add file fields. Every file stays open until the endpoint has returned (the
+						# caller's stack closes it), so a route reads an UploadFile, small or large.
 						if request.files:
-							for field_name, fileobj in request.files.items():
-								if hasattr(fileobj, "read"):
-									content_length = getattr(fileobj, "content_length", None)
-									# Check if content_length is set and is greater than 0
-									# This is to avoid the case where content_length is not set
-									# and the file is being read into memory
-									if content_length is not None and content_length > 0:
-										if content_length <= MAX_IN_MEMORY_FILE_SIZE:
-											# Small file: Read content into memory
-											file_content = fileobj.read()
-											_items.append((field_name, file_content))
-											fileobj.close()  # Explicitly close the file
-										else:
-											# Large file: Wrap in UploadFile without reading
-											upload_file = UploadFile(
-												file=fileobj,
-												headers=request_headers,
-											)
-											_items.append((field_name, upload_file))
-											if hasattr(fileobj, "close"):
-												file_stack_form_files.callback(fileobj.close)
-									else:
-										# content_length is not set; treat as large file
-										upload_file = UploadFile(
-											file=fileobj,
-											filename=fileobj.filename,
-											headers=request_headers,
-										)
-										_items.append((field_name, upload_file))
-										if hasattr(fileobj, "close"):
-											file_stack_form_files.callback(fileobj.close)
-								else:
-									# Handle cases where 'read' is not available
+							for field_name, fileobj in request.files.items(multi=True):
+								if not hasattr(fileobj, "read"):
 									raise HTTPException(
 										status_code=400,
 										detail=_("Cannot process the uploaded file for field '{0}'.").format(
 											field_name
 										),
 									)
+								_items.append(
+									(
+										field_name,
+										UploadFile(
+											file=fileobj.stream,
+											filename=fileobj.filename,
+											headers=Headers({"content-type": fileobj.content_type or ""}),
+										),
+									)
+								)
+								file_stack_form_files.callback(fileobj.close)
 						parsed_structured_body = FormData(_items)
 						body_for_request_validation_error = parsed_structured_body
 				else:  # Not form, must be other type of body (e.g. JSON)
@@ -735,7 +711,9 @@ class APIRoute(FastAPIRoute):
 						)
 						if current_status_code is not None:
 							response_args["status_code"] = current_status_code
-						if solved_result.response.status_code:
+						# the sub-response starts at 200: only a dependency that changed it overrides the route's
+						# own status_code. ponytail: a dependency setting exactly 200 cannot override a route's 202.
+						if solved_result.response.status_code != 200:
 							response_args["status_code"] = solved_result.response.status_code
 
 						content = serialize_response(

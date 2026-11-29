@@ -3,10 +3,24 @@ from http import HTTPStatus
 from typing import Any, Optional
 
 from fastapi.encoders import jsonable_encoder
-from werkzeug.wrappers import Response
+from werkzeug.wrappers import Response as WerkzeugResponse
 
 
-class JSONResponse(Response):
+class Response(WerkzeugResponse):
+	"""FastAPI-style arguments for any body: Response(content=xlsx_bytes, media_type="application/vnd...")."""
+
+	def __init__(
+		self,
+		content: Any = None,
+		status_code: int | str | HTTPStatus | None = 200,
+		headers: Optional[dict] = None,
+		media_type: Optional[str] = None,
+		**kwargs,
+	):
+		super().__init__(response=content, status=status_code, headers=headers, mimetype=media_type, **kwargs)
+
+
+class JSONResponse(WerkzeugResponse):
 	"""
 	A custom Werkzeug Response class for JSON content.
 	"""
@@ -57,7 +71,7 @@ class JSONResponse(Response):
 		self.set_data(json.dumps(encoded_value))
 
 
-class PlainTextResponse(Response):
+class PlainTextResponse(WerkzeugResponse):
 	"""
 	A custom Werkzeug Response class for plain text content.
 	"""
