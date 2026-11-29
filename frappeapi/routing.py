@@ -691,15 +691,6 @@ class APIRoute(FastAPIRoute):
 				return self._error_response(request, exc)
 
 	def _serialize(self, raw_response: Any, sub_response: WerkzeugResponse) -> WerkzeugResponse:
-		response_args: Dict[str, Any] = {}
-		current_status_code = self.status_code if self.status_code else sub_response.status_code
-		if current_status_code is not None:
-			response_args["status_code"] = current_status_code
-		# the sub-response starts at 200: only a dependency that changed it overrides the route's
-		# own status_code. ponytail: a dependency setting exactly 200 cannot override a route's 202.
-		if sub_response.status_code != 200:
-			response_args["status_code"] = sub_response.status_code
-
 		content = serialize_response(
 			field=self.secure_cloned_response_field,
 			response_content=raw_response,
@@ -716,7 +707,8 @@ class APIRoute(FastAPIRoute):
 		else:
 			actual_response_class = self.response_class
 
-		response = actual_response_class(content, **response_args)
+		# Nothing sets a status on sub_response (dependencies are not solved), so the route's own counts.
+		response = actual_response_class(content, status_code=self.status_code or 200)
 		if not is_body_allowed_for_status_code(response.status_code):
 			response.data = b""
 
