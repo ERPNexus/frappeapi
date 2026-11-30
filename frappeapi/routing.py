@@ -669,6 +669,13 @@ class APIRoute(FastAPIRoute):
 				0,
 				get_parameterless_sub_dependant(depends=depends, path=self.path_format),
 			)
+		if self.dependant.dependencies:
+			# Never solved: the endpoint would get the Depends object itself, and an auth or file
+			# check placed in a dependency would silently not run.
+			raise FrappeAPIError(
+				f"{self.name}: Depends() is not supported by frappeapi yet; "
+				"call the dependency inside the endpoint instead."
+			)
 
 		self._flat_dependant = get_flat_dependant(self.dependant)
 		self._embed_body_fields = _should_embed_body_fields(self._flat_dependant.body_params)
