@@ -107,6 +107,12 @@ class UpgradeRequired(ApiError):
 	code, status = "upgrade_required", 426
 
 
+class Unauthenticated(ApiError):
+	"""A Guest on a route without allow_guest=True (0.6.3)."""
+
+	code, status = "unauthenticated", 401
+
+
 def envelope(code: str, message: str, status: int, data=None) -> JSONResponse:
 	return JSONResponse(
 		content={"success": False, "message": message, "error_code": code, "data": data}, status_code=status

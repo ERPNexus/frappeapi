@@ -506,8 +506,11 @@ class APIRoute(FastAPIRoute):
 		fastapi_path_format_flag: bool = False,
 		# The FastAPI-style path template provided by the user, e.g., "/items/{item_id}"
 		user_defined_fastapi_path_segment: Optional[str] = None,
+		# False: a Guest session gets 401 before the body is read.
+		allow_guest: bool = False,
 	):
 		self.endpoint = endpoint
+		self.allow_guest = allow_guest
 		self.fastapi_path_format_flag = fastapi_path_format_flag
 		self.user_defined_fastapi_path_segment = user_defined_fastapi_path_segment
 
@@ -687,6 +690,18 @@ class APIRoute(FastAPIRoute):
 				stacklevel=4,  # the caller of handle_request
 			)
 
+	def _refuse_guest(self) -> None:
+		"""allow_guest=False: a Guest gets 401 before anything reads the body. Runs inside
+		contract.run, so an outdated client gets its 426 first, and the 401 carries the contract
+		headers. No session at all counts as Guest."""
+		if self.allow_guest:
+			return
+		user = getattr(getattr(frappe.local, "session", None), "user", None)
+		if not user or user == "Guest":
+			from frappeapi.errors import Unauthenticated
+
+			raise Unauthenticated(_("Authentication required"))
+
 	def _parse_body(self, request: WerkzeugRequest, uploads: ExitStack) -> Tuple[Any, Any]:
 		"""(body to validate, body to report in a RequestValidationError). Raises HTTPException(400)
 		for a body that cannot be read."""
@@ -708,6 +723,7 @@ class APIRoute(FastAPIRoute):
 		"""Parse, validate, call and serialize; every error, body parsing included, is rendered here."""
 		with ExitStack() as exit_stack_validation:
 			try:
+				self._refuse_guest()
 				body, body_for_error = self._parse_body(request, uploads)
 				solved_result = parse_and_validate_request(
 					request=request,
@@ -762,9 +778,10 @@ class APIRoute(FastAPIRoute):
 		):
 			if isinstance(exc, cls):
 				return (self.exception_handlers.get(cls) or default)(request, exc)
+		from frappeapi.errors import ApiError, handle as handle_api_error
+
 		handler = self.exception_handlers.get(type(exc))
 		if not handler:
-			from frappeapi.errors import ApiError
 
 			# MRO fallback: ApiError subclasses everywhere; any exception in a contract app
 			# (e.g. a frappe.ValidationError subclass first imported mid-request).
@@ -772,6 +789,8 @@ class APIRoute(FastAPIRoute):
 			if isinstance(exc, ApiError) or self.contract_app:
 				handlers = self.exception_handlers
 				handler = next((handlers[c] for c in type(exc).__mro__ if handlers.get(c)), None)
+		if not handler and isinstance(exc, ApiError):
+			handler = handle_api_error  # a route built without FrappeAPI (no default ApiError handler)
 		if handler:
 			return handler(request, exc)
 		# Unhandled: a 500.
@@ -890,12 +909,15 @@ class APIRouter:
 				response_class=current_response_class,
 				fastapi_path_format_flag=self.fastapi_path_format,
 				user_defined_fastapi_path_segment=path,
+				allow_guest=allow_guest,
 			)
 			route.contract_app = self.contract_app
 			self.routes.append(route)
 
-			# When the route is called, it will be handled by the route's handle_request method
-			@whitelist(methods=methods, allow_guest=allow_guest, xss_safe=xss_safe)
+			# When the route is called, it will be handled by the route's handle_request method.
+			# Whitelisted for Guests too: the route itself refuses a Guest (401 in the envelope,
+			# like a FastAPI-style route), instead of Frappe's 403 page before frappeapi runs.
+			@whitelist(methods=methods, allow_guest=True, xss_safe=xss_safe)
 			def wrapper(*args, **kwargs):
 				return route.handle_request(*args, **kwargs)
 
