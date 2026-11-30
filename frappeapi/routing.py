@@ -658,8 +658,7 @@ class APIRoute(FastAPIRoute):
 		self._warn_dotted_path_template()
 		request = frappe.request
 		with ExitStack() as uploads:  # closes the uploaded files, unless a returned Response took them
-			body, body_for_error = self._parse_body(request, uploads)
-			response = self._call_endpoint(request, body, body_for_error, uploads)
+			response = self._call_endpoint(request, uploads)
 		if response is None:
 			import traceback
 
@@ -705,11 +704,11 @@ class APIRoute(FastAPIRoute):
 				status_code=400, detail=_("There was an error parsing the body or handling files.")
 			) from e
 
-	def _call_endpoint(
-		self, request: WerkzeugRequest, body: Any, body_for_error: Any, uploads: ExitStack
-	) -> Optional[WerkzeugResponse]:
+	def _call_endpoint(self, request: WerkzeugRequest, uploads: ExitStack) -> Optional[WerkzeugResponse]:
+		"""Parse, validate, call and serialize; every error, body parsing included, is rendered here."""
 		with ExitStack() as exit_stack_validation:
 			try:
+				body, body_for_error = self._parse_body(request, uploads)
 				solved_result = parse_and_validate_request(
 					request=request,
 					dependant=self.dependant,

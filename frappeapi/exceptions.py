@@ -23,6 +23,7 @@ class HTTPException(WerkzeugHTTPException):
 			detail = http.HTTPStatus(status_code).phrase
 		super().__init__(description=detail, response=None)
 
+		self.code = status_code  # werkzeug's own status: Frappe renders an escaped one with it
 		self.status_code = status_code
 		self.detail = detail
 		self.headers = headers
