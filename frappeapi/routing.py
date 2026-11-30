@@ -419,6 +419,20 @@ def _form_data(request: WerkzeugRequest, uploads: ExitStack) -> FormData:
 	return FormData(items)
 
 
+def _describe_uploads(value: Any) -> Any:
+	"""value with every upload replaced by {filename, content_type, size}: a validation error must
+	not dump an UploadFile's internals, nor make jsonable_encoder iterate (read) the file."""
+	if isinstance(value, StarletteUploadFile):
+		return {"filename": value.filename, "content_type": value.content_type, "size": value.size}
+	if isinstance(value, FormData):
+		return FormData([(k, _describe_uploads(v)) for k, v in value.multi_items()])
+	if isinstance(value, dict):
+		return {k: _describe_uploads(v) for k, v in value.items()}
+	if isinstance(value, (list, tuple)):
+		return type(value)(_describe_uploads(v) for v in value)
+	return value
+
+
 def _hand_over_uploads(request: WerkzeugRequest, body: Any, response: WerkzeugResponse, uploads: ExitStack) -> None:
 	"""A returned Response may still read an upload (a streamed body): the files close with the
 	response, after it was sent. werkzeug's Request.application (Frappe's WSGI wrapper) closes every
@@ -757,7 +771,10 @@ class APIRoute(FastAPIRoute):
 					embed_body_fields=self._embed_body_fields,
 				)
 				if solved_result.errors:
-					raise RequestValidationError(solved_result.errors, body=body_for_error)
+					raise RequestValidationError(
+						[_describe_uploads(error) for error in solved_result.errors],
+						body=_describe_uploads(body_for_error),
+					)
 				raw_response = self.endpoint(**solved_result.values)
 				if isinstance(raw_response, WerkzeugResponse):
 					_hand_over_uploads(request, body, raw_response, uploads)

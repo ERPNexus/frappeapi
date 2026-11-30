@@ -13,7 +13,8 @@ from fastapi import File, Form, UploadFile
 from werkzeug.wrappers import Response as WerkzeugResponse
 
 from frappeapi import FrappeAPI
-from frappeapi.responses import Response
+from frappeapi.exceptions import RequestValidationError
+from frappeapi.responses import JSONResponse, Response
 
 app = FrappeAPI(title="uploads", fastapi_path_format=True)
 
@@ -298,3 +299,42 @@ def test_bytes_are_read_from_the_start_even_after_someone_read_the_stream():
 	frappe.local.request.files["file"].read()  # e.g. a before_request hook
 	r = route.handle_request()
 	assert json.loads(r.get_data()) == {"size": 5}
+
+
+# --- a 422 describes an upload, never dumps or reads it (study I3) ---
+
+SEEN = {}
+described = FrappeAPI(title="uploads-described", fastapi_path_format=True)
+
+
+@described.exception_handler(RequestValidationError)
+def _record(request, exc):
+	SEEN.update(errors=exc.errors(), body=exc.body, position=request.files["note"].stream.tell())
+	return JSONResponse(content={"detail": exc.errors()}, status_code=422)
+
+
+@described.post("/uploads-described/note")
+def described_note(note: str = Form(...)) -> dict:
+	return {"note": note}
+
+
+@app.post("/uploads/note")
+def note_only(note: str = Form(...)) -> dict:
+	return {"note": note}
+
+
+def test_a_file_where_text_is_expected_is_described_not_dumped():
+	r = call_route(app, "/uploads/note", "POST", {"note": _file(b"a\n" * 1000)})
+	assert r.status_code == 422
+	(error,) = json.loads(r.get_data())["detail"]
+	assert error["loc"] == ["body", "note"]
+	assert error["input"] == {"filename": "a.csv", "content_type": "text/csv", "size": 2000}
+
+
+def test_the_validation_error_never_reads_the_upload():
+	SEEN.clear()
+	r = call_route(described, "/uploads-described/note", "POST", {"note": _file(b"a\n" * 1000)})
+	assert r.status_code == 422
+	assert SEEN["position"] == 0  # nothing iterated the upload to build the error
+	assert SEEN["errors"][0]["input"] == {"filename": "a.csv", "content_type": "text/csv", "size": 2000}
+	assert not any(isinstance(v, UploadFile) for _k, v in SEEN["body"].multi_items())
