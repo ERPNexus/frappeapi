@@ -199,31 +199,46 @@ def create_model_field(
 		) from None
 
 
+def _read_upload(upload: UploadFile) -> bytes:
+	"""The whole upload, from its start (a hook may have read frappe.request.files first)."""
+	with suppress(AttributeError, OSError):
+		upload.file.seek(0)
+	return upload.file.read()
+
+
 def _extract_form_body(
 	body_fields: List[ModelField],
 	received_body: FormData,
-) -> Dict[str, Any]:
-	values = {}
-	first_field = body_fields[0]
-	first_field_info = first_field.field_info
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+	"""(values, errors). Each File field's own annotation decides whether its upload is read into
+	bytes, whatever the field order. A text part inside a List[bytes] field is an error."""
+	values: Dict[str, Any] = {}
+	errors: List[Dict[str, Any]] = []
 
 	for field in body_fields:
 		value = _get_multidict_value(field, received_body)
+		info = field.field_info
 
-		if isinstance(first_field_info, params.File) and is_bytes_or_nonable_bytes_annotation(field.field_info.annotation) and isinstance(value, UploadFile):
-			# Synchronously read the file content using the underlying file object
-			value = value.file.read()
-		elif is_bytes_sequence_annotation(field.field_info.annotation) and isinstance(first_field_info, params.File) and value_is_sequence(value):
-			# For sequence types, read each file sequentially
-			assert isinstance(value, sequence_types)  # type: ignore[arg-type]
-			results: List[Union[bytes, str]] = []
-
-			for sub_value in value:
-				# Synchronously read each file and append the content
-				file_content = sub_value.file.read()
-				results.append(file_content)
-
-			value = serialize_sequence_value(field=field, value=results)
+		if isinstance(info, params.File):
+			if is_bytes_or_nonable_bytes_annotation(info.annotation) and isinstance(value, UploadFile):
+				value = _read_upload(value)
+			elif is_bytes_sequence_annotation(info.annotation) and value_is_sequence(value):
+				assert isinstance(value, sequence_types)  # type: ignore[arg-type]
+				results: List[bytes] = []
+				for index, sub_value in enumerate(value):
+					if isinstance(sub_value, UploadFile):
+						results.append(_read_upload(sub_value))
+					else:
+						errors.append(
+							{
+								"type": "value_error",
+								"loc": ("body", field.alias, index),
+								"msg": "Expected a file, received a text field",
+								"input": sub_value,
+								"ctx": {"error": "not a file"},
+							}
+						)
+				value = serialize_sequence_value(field=field, value=results)
 		if value is not None:
 			values[field.alias] = value
 
@@ -231,7 +246,7 @@ def _extract_form_body(
 		if key not in values:
 			values[key] = value
 
-	return values
+	return values, errors
 
 
 def request_body_to_args(
@@ -250,14 +265,23 @@ def request_body_to_args(
 	fields_to_extract: List[ModelField] = body_fields
 	if single_not_embedded_field and lenient_issubclass(first_field.field_info.annotation, BaseModel):
 		fields_to_extract = get_cached_model_fields(first_field.field_info.annotation)
+	extract_errors: List[Dict[str, Any]] = []
 	if isinstance(received_body, FormData):
-		body_to_process = _extract_form_body(fields_to_extract, received_body)
+		body_to_process, extract_errors = _extract_form_body(fields_to_extract, received_body)
+	if extract_errors:
+		# Those fields are not validated again: one clean error each, not a second "bytes" one.
+		errors.extend(extract_errors)
+		if single_not_embedded_field:
+			return {}, errors
+	failed = {error["loc"][1] for error in extract_errors}
 	if single_not_embedded_field:
 		loc: Tuple[str, ...] = ("body",)
 		v_, errors_ = _validate_value_with_model_field(field=first_field, value=body_to_process, values=values, loc=loc)
 		return {first_field.name: v_}, errors_
 
 	for field in body_fields:
+		if field.alias in failed:
+			continue
 		loc = ("body", field.alias)
 		value: Optional[Any] = None
 		if body_to_process is not None:

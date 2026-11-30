@@ -44,6 +44,21 @@ def many_bytes(files: List[bytes] = File(...)) -> dict:
 	return {"bodies": [f.decode() for f in files]}
 
 
+@app.post("/uploads/form-then-bytes")
+def form_then_bytes(note: str = Form(...), file: bytes = File(...)) -> dict:
+	return {"note": note, "file": file.decode()}
+
+
+@app.post("/uploads/form-then-bytes-list")
+def form_then_bytes_list(note: str = Form(...), files: List[bytes] = File(...)) -> dict:
+	return {"note": note, "files": [f.decode() for f in files]}
+
+
+@app.post("/uploads/form-then-optional-bytes")
+def form_then_optional_bytes(note: str = Form(...), file: Optional[bytes] = File(None)) -> dict:
+	return {"note": note, "file": file.decode() if file is not None else None}
+
+
 @app.post("/uploads/optional")
 def optional(note: str = Form(...), file: Optional[UploadFile] = File(None)) -> dict:
 	return {"note": note, "file": file.filename if file else None}
@@ -239,3 +254,47 @@ def test_contract_app_upload(contract_release):
 	assert json.loads(r.get_data()) == {"body": "hello"}
 	assert r.headers["X-Server-Contract"] == "2"
 	assert _stored()[0].stream.closed
+
+
+# --- bytes params, whatever the field order (study I1) ---
+
+
+def test_bytes_after_a_form_field():
+	r = call_route(app, "/uploads/form-then-bytes", "POST", {"note": "n", "file": _file(b"abc")})
+	assert r.status_code == 200, r.get_data()
+	assert json.loads(r.get_data()) == {"note": "n", "file": "abc"}
+
+
+def test_bytes_list_after_a_form_field():
+	r = call_route(app, "/uploads/form-then-bytes-list", "POST", {"note": "n", "files": [_file(b"1"), _file(b"2")]})
+	assert r.status_code == 200, r.get_data()
+	assert json.loads(r.get_data()) == {"note": "n", "files": ["1", "2"]}
+
+
+def test_optional_bytes_after_a_form_field():
+	r = call_route(app, "/uploads/form-then-optional-bytes", "POST", {"note": "n", "file": _file(b"abc")})
+	assert json.loads(r.get_data()) == {"note": "n", "file": "abc"}
+	r = call_route(app, "/uploads/form-then-optional-bytes", "POST", {"note": "n"})
+	assert json.loads(r.get_data()) == {"note": "n", "file": None}
+
+
+def test_a_text_part_in_a_bytes_list_is_a_422():
+	r = call_route(app, "/uploads/form-then-bytes-list", "POST", {"note": "n", "files": [_file(b"1"), "text"]})
+	assert r.status_code == 422, r.get_data()
+	(error,) = json.loads(r.get_data())["detail"]
+	# werkzeug keeps text parts and files apart, so the index counts text parts first
+	assert error["loc"] == ["body", "files", 0]
+	assert error["type"] == "value_error"
+	assert error["input"] == "text"
+
+
+def test_bytes_are_read_from_the_start_even_after_someone_read_the_stream():
+	from werkzeug.test import EnvironBuilder
+
+	route = next(r for r in app.router.routes if r.user_defined_fastapi_path_segment == "/uploads/raw")
+	frappe.local.request = EnvironBuilder(path="/api/uploads/raw", method="POST", data={"file": _file(b"12345")}).get_request()
+	frappe.local.request.path_params = {}
+	frappe.local.form_dict = frappe._dict()
+	frappe.local.request.files["file"].read()  # e.g. a before_request hook
+	r = route.handle_request()
+	assert json.loads(r.get_data()) == {"size": 5}
