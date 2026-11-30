@@ -403,13 +403,19 @@ def _form_data(request: WerkzeugRequest, uploads: ExitStack) -> FormData:
 	"""The request's form fields and files as FormData. `uploads` closes every file."""
 	if parse_options_header is None:
 		raise RuntimeError("The `python-multipart` library must be installed to use form parsing.")
+	request.get_data()  # cached, so werkzeug parses the form from it (Frappe's make_form_dict did this already)
 	items: List[Tuple[str, Union[str, StarletteUploadFile]]] = list(request.form.items(multi=True))
+	if not items and not request.files:
+		_refuse_malformed_multipart(request)
 	for name, storage in request.files.items(multi=True):
 		# The stream itself, not storage.close: a returned Response detaches it from the storage.
 		uploads.callback(storage.stream.close)  # registered first, so nothing below can leave it open
+		size = _stream_size(storage.stream)
+		if not storage.filename and not size:
+			continue  # a browser's empty file input (filename="", no content): no file was chosen
 		upload = UploadFile(
 			file=storage.stream,
-			size=_stream_size(storage.stream),
+			size=size,
 			filename=storage.filename,
 			# The part's own headers, as Starlette's parser keeps them: werkzeug decoded them as UTF-8,
 			# so encode them back (latin-1 would refuse a non-Latin filename).
@@ -417,6 +423,23 @@ def _form_data(request: WerkzeugRequest, uploads: ExitStack) -> FormData:
 		)
 		items.append((name, upload))
 	return FormData(items)
+
+
+def _refuse_malformed_multipart(request: WerkzeugRequest) -> None:
+	"""werkzeug parses forms silently: a multipart body it cannot read (no or wrong boundary, cut
+	short, garbage, a non-UTF-8 part header) looks like an empty form, and every field would be
+	'Field required'. Re-parse an empty-looking one strictly; a parse error is a 400."""
+	if request.mimetype != "multipart/form-data":
+		return
+	data = request.get_data()
+	if not data:
+		return
+	from werkzeug.formparser import FormDataParser
+
+	try:
+		FormDataParser(silent=False).parse(io.BytesIO(data), request.mimetype, len(data), request.mimetype_params)
+	except ValueError as e:  # UnicodeDecodeError included
+		raise HTTPException(status_code=400, detail=_("Malformed multipart body")) from e
 
 
 def _describe_uploads(value: Any) -> Any:

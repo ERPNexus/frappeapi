@@ -65,6 +65,11 @@ def optional(note: str = Form(...), file: Optional[UploadFile] = File(None)) -> 
 	return {"note": note, "file": file.filename if file else None}
 
 
+@app.post("/uploads/optional-only")
+def optional_only(note: Optional[str] = Form(None), file: Optional[UploadFile] = File(None)) -> dict:
+	return {"note": note, "file": file.filename if file else None}
+
+
 @app.post("/uploads/with-count")
 def with_count(count: int = Form(...), file: UploadFile = File(...)) -> dict:
 	return {"count": count}
@@ -410,3 +415,53 @@ def test_a_chunked_body_under_the_cap_is_read():
 	r = _chunked("/uploads/one", _multipart(b"0" * 100), cap=100_000)
 	assert r.status_code == 200, r.get_data()
 	assert _envelope(r)["size"] == 100
+
+
+# --- a body that is not multipart, and an empty file input (study M1, M3) ---
+
+_PART = b'--B\r\nContent-Disposition: form-data; name="file"; filename="a.bin"\r\n\r\nx\r\n--B--\r\n'
+
+
+@pytest.mark.parametrize(
+	"content_type,body",
+	[
+		("multipart/form-data", _PART),  # no boundary
+		("multipart/form-data; boundary=C", _PART),  # wrong boundary
+		("multipart/form-data; boundary=B", _PART[:-12]),  # truncated, no closing boundary
+		("multipart/form-data; boundary=B", b"--B\r\nContent-Dispos"),  # cut in the part headers
+		("multipart/form-data; boundary=B", b"hello world"),  # garbage
+		("multipart/form-data; boundary=B", _PART.replace(b"a.bin", b"\xe9.bin")),  # Latin-1 header
+	],
+)
+def test_malformed_multipart_is_400(content_type, body):
+	r = call_route(app, "/uploads/one", "POST", body, headers={"Content-Type": content_type})
+	assert r.status_code == 400, r.get_data()
+	assert json.loads(r.get_data()) == {"detail": "Malformed multipart body"}
+
+
+def test_an_empty_multipart_form_is_not_malformed():
+	r = call_route(app, "/uploads/optional-only", "POST", b"--B--\r\n", headers={"Content-Type": "multipart/form-data; boundary=B"})
+	assert r.status_code == 200, r.get_data()
+
+
+_EMPTY_INPUT = b'--B\r\nContent-Disposition: form-data; name="file"; filename=""\r\nContent-Type: application/octet-stream\r\n\r\n\r\n'
+
+
+def test_an_empty_file_input_is_none_for_an_optional_file():
+	body = _EMPTY_INPUT + b'--B\r\nContent-Disposition: form-data; name="note"\r\n\r\nn\r\n--B--\r\n'
+	r = call_route(app, "/uploads/optional", "POST", body, headers={"Content-Type": "multipart/form-data; boundary=B"})
+	assert r.status_code == 200, r.get_data()
+	assert json.loads(r.get_data()) == {"note": "n", "file": None}
+	assert _stored()[0].stream.closed  # skipped, still closed
+
+
+def test_an_empty_file_input_is_missing_for_a_required_file():
+	r = call_route(app, "/uploads/one", "POST", _EMPTY_INPUT + b"--B--\r\n", headers={"Content-Type": "multipart/form-data; boundary=B"})
+	assert r.status_code == 422
+	assert json.loads(r.get_data())["detail"][0]["type"] == "missing"
+
+
+def test_an_empty_file_with_a_name_is_still_a_file():
+	r = call_route(app, "/uploads/one", "POST", {"file": _file(b"", "empty.csv")})
+	assert r.status_code == 200, r.get_data()
+	assert json.loads(r.get_data())["size"] == 0
