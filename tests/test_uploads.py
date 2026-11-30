@@ -486,3 +486,18 @@ def test_an_empty_file_with_a_name_is_still_a_file():
 	r = call_route(app, "/uploads/one", "POST", {"file": _file(b"", "empty.csv")})
 	assert r.status_code == 200, r.get_data()
 	assert json.loads(r.get_data())["size"] == 0
+
+
+@app.get("/uploads/download-passthrough")
+def download_passthrough() -> WerkzeugResponse:
+	from werkzeug.wsgi import wrap_file
+
+	return WerkzeugResponse(wrap_file(frappe.request.environ, io.BytesIO(b"file")), direct_passthrough=True)
+
+
+def test_a_passthrough_response_without_uploads_is_not_wrapped():
+	"""So a server's wsgi.file_wrapper (sendfile) still sees its FileWrapper (review M4)."""
+	from werkzeug.wsgi import FileWrapper
+
+	r = call_route(app, "/uploads/download-passthrough")
+	assert isinstance(r.response, FileWrapper)

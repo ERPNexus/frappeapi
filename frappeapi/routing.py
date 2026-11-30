@@ -510,13 +510,16 @@ def _hand_over_uploads(request: WerkzeugRequest, body: Any, response: WerkzeugRe
 	from werkzeug.wsgi import ClosingIterator
 
 	stack = uploads.pop_all()
-	if isinstance(body, FormData):
-		handed = {id(v.file) for _k, v in body.multi_items() if isinstance(v, StarletteUploadFile)}
-		for _name, storage in request.files.items(multi=True):
-			if id(storage.stream) in handed:
-				storage.stream = io.BytesIO()
+	if not isinstance(body, FormData) or not request.files:
+		stack.close()  # nothing was uploaded (or only empty inputs): leave the response untouched
+		return
+	handed = {id(v.file) for _k, v in body.multi_items() if isinstance(v, StarletteUploadFile)}
+	for _name, storage in request.files.items(multi=True):
+		if id(storage.stream) in handed:
+			storage.stream = io.BytesIO()
 	response.call_on_close(stack.close)
 	if response.direct_passthrough:
+		# Only when there are uploads: wrapping hides a FileWrapper from wsgi.file_wrapper (sendfile).
 		# werkzeug hands a passthrough body to the server as it is and never calls response.close().
 		response.response = ClosingIterator(response.response, stack.close)
 
@@ -1072,14 +1075,16 @@ class APIRouter:
 			route.authenticate = self.authenticate
 			self.routes.append(route)
 
-			# When the route is called, it will be handled by the route's handle_request method.
-			# Whitelisted for Guests too: the route itself refuses a Guest (401 in the envelope,
-			# like a FastAPI-style route), instead of Frappe's 403 page before frappeapi runs.
-			@whitelist(methods=methods, allow_guest=True, xss_safe=xss_safe)
 			def wrapper(*args, **kwargs):
 				return route.handle_request(*args, **kwargs)
 
-			return wrapper
+			if self.fastapi_path_format:
+				# The patched frappe.api.handle calls the route; the module keeps the plain function,
+				# so whitelisting this wrapper would only add an unreachable guest method.
+				return wrapper
+			# Dotted path: whitelisted for Guests too, the route itself refuses a Guest (401 in the
+			# envelope, like a FastAPI-style route), instead of Frappe's 403 page before frappeapi runs.
+			return whitelist(methods=methods, allow_guest=True, xss_safe=xss_safe)(wrapper)
 
 		return decorator
 

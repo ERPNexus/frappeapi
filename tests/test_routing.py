@@ -39,3 +39,16 @@ def test_dotted_route_with_depends_is_refused_too():
 		@dotted.get("/routing/dotted-depends")
 		def dotted_depends(value: str = Depends(dep)) -> dict:
 			return {"value": value}
+
+
+def test_fastapi_style_routes_are_not_whitelisted():
+	"""Their module attribute stays the plain function; no unreachable wrapper is whitelisted (review M3)."""
+	import frappe
+
+	before = len(frappe.whitelisted), len(frappe.guest_methods)
+
+	@app.get("/routing/plain")
+	def plain() -> dict:
+		return {}
+
+	assert (len(frappe.whitelisted), len(frappe.guest_methods)) == before
