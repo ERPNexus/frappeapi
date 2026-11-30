@@ -40,6 +40,7 @@ Every `FrappeAPI` route, logged-in or Guest, sets `frappe.local.lang` from the r
 ## Changes in 0.6.3
 
 - **BREAKING: `allow_guest` is enforced.** A Guest session now gets `401 {"success": false, "error_code": "unauthenticated", ...}` on every route without `allow_guest=True`, FastAPI-style and dotted alike. Until 0.6.2 a FastAPI-style route never checked the flag (Guests reached every route), and a dotted route answered Frappe's 403 page. The default stays `allow_guest=False`: mark every route a Guest must reach (login, OTP, sign-up, password reset, public data, webhooks, health checks) with `allow_guest=True`. An app that authenticates inside the route itself (its own token header, a webhook signature) leaves `frappe.session.user` as Guest when frappeapi checks, so its routes need `allow_guest=True` too, and their own check stays in the route. The check runs before the body is read; in a contract app it runs after the 426 for an outdated client, and the 401 carries the contract headers. It is an `errors.Unauthenticated`, so the app's `ApiError` handler renders it. Dotted routes are now whitelisted for Guests (they appear in `frappe.guest_methods`) and refuse them themselves.
+- New `FrappeAPI(..., authenticate=hook)`: an app that authenticates with its own credentials (a token header) passes a hook that runs on every route of the app, after the contract's 426 and before the Guest check and the body. It sets the caller with `frappe.set_user()`; frappeapi restores the previous user when the route returns. See "Guest access".
 - A route that returns a werkzeug `Response` streaming an upload works in production. werkzeug's `Request.application` (Frappe's WSGI wrapper) closes `request.files` before the body is sent, which broke it with "I/O operation on closed file"; the route's streams are now detached from `request.files` and close with the response, `direct_passthrough` included.
 - `bytes` and `List[bytes]` File params work whatever the field order (they needed to be the first body field). A text part inside a `List[bytes]` field is a 422 instead of a 500. A `bytes` param is read from the start of the upload.
 - A validation error never contains an `UploadFile`: a file input is `{"filename", "content_type", "size"}` in `errors()` and in the error's `body`, and the file is not read to build the error.
@@ -366,7 +367,29 @@ def login(body: LoginIn) -> LoginOut:
     ...
 ```
 
-The route sees `frappe.session.user` as Frappe set it (session cookie, `Authorization: token`, OAuth). A route that authenticates the caller itself (its own header token, a webhook signature) must be `allow_guest=True` and keep its own check.
+The route sees `frappe.session.user` as Frappe set it (session cookie, `Authorization: token`, OAuth).
+
+An app with its own credentials (for example a token in a custom header) passes an `authenticate` hook instead of marking every route `allow_guest=True`:
+
+```python
+def authenticate(request) -> None:
+    token = request.headers.get("X-MyApp-Token")
+    if not token:
+        return  # no credentials: stay Guest (allow_guest routes still work; others get 401)
+    user = verify(token)  # the app's own check
+    if not user:
+        raise frappe.AuthenticationError(_("Invalid token"))  # rendered by the app's handler
+    frappe.set_user(user)
+
+app = FrappeAPI(title="My API", fastapi_path_format=True, authenticate=authenticate)
+```
+
+- It runs on every route of the app, `allow_guest=True` ones included, so it must authenticate only when its credentials are present and otherwise return.
+- Order: `Accept-Language`, the contract's 426, the hook, the Guest check (401), the size check (413), then the body.
+- An exception it raises is rendered by the app's exception handlers, like one raised in the route.
+- The user it sets lasts for that route: frappeapi restores the previous user (Guest) when the route returns, so after-request hooks and the next request on the same worker never see it.
+
+A route that checks a credential frappeapi cannot see beforehand (a webhook signature over the body) must be `allow_guest=True` and keep its own check.
 
 ### Responses
 
