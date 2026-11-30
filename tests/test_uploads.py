@@ -95,6 +95,14 @@ def echo_passthrough(file: UploadFile = File(...)) -> WerkzeugResponse:
 	return WerkzeugResponse(file.file, mimetype="application/octet-stream", direct_passthrough=True)
 
 
+@app.post("/uploads/echo-wrapped")
+def echo_wrapped(file: UploadFile = File(...)) -> WerkzeugResponse:
+	from werkzeug.wsgi import wrap_file
+
+	HANDED[:] = [file.file]
+	return WerkzeugResponse(wrap_file(frappe.request.environ, file.file), direct_passthrough=True)
+
+
 @app.post("/uploads/ack")
 def ack(file: UploadFile = File(...)) -> Response:
 	HANDED[:] = [file.file]
@@ -209,7 +217,7 @@ def test_a_returned_response_closes_the_uploads():
 
 
 @pytest.mark.parametrize("size", [5, 700_000])  # in memory, and rolled over to a temp file
-@pytest.mark.parametrize("path", ["/uploads/echo", "/uploads/echo-passthrough"])
+@pytest.mark.parametrize("path", ["/uploads/echo", "/uploads/echo-passthrough", "/uploads/echo-wrapped"])
 def test_a_returned_response_streams_the_upload_through_the_wsgi_wrapper(path, size):
 	"""werkzeug's Request.application closes request.files when Frappe's app returns, before
 	the server sends the body: the upload must still stream, and close once it was sent."""
