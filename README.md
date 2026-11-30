@@ -37,6 +37,20 @@ Every `FrappeAPI` route, logged-in or Guest, sets `frappe.local.lang` from the r
 - Browsers send this header automatically, so a desk user calling a FrappeAPI route gets the browser's language rather than their User language.
 - Every FrappeAPI response carries `Vary: Accept-Language`, appended to any `Vary` already set, so shared caches keep the languages apart.
 
+## Changes in 0.6.3
+
+- **BREAKING: `allow_guest` is enforced.** A Guest session now gets `401 {"success": false, "error_code": "unauthenticated", ...}` on every route without `allow_guest=True`, FastAPI-style and dotted alike. Until 0.6.2 a FastAPI-style route never checked the flag (Guests reached every route), and a dotted route answered Frappe's 403 page. The default stays `allow_guest=False`: mark every route a Guest must reach (login, OTP, sign-up, password reset, public data, webhooks, health checks) with `allow_guest=True`. An app that authenticates inside the route itself (its own token header, a webhook signature) leaves `frappe.session.user` as Guest when frappeapi checks, so its routes need `allow_guest=True` too, and their own check stays in the route. The check runs before frappeapi parses or validates the body (Frappe itself has already buffered and parsed it: see "Guest access"); in a contract app it runs after the 426 for an outdated client, and the 401 carries the contract headers. It is an `errors.Unauthenticated`, so the app's `ApiError` handler renders it. Dotted routes are now whitelisted for Guests (they appear in `frappe.guest_methods`) and refuse them themselves.
+- New `FrappeAPI(..., authenticate=hook)`: an app that authenticates with its own credentials (a token header) passes a hook that runs on every route of the app, after the contract's 426 and before the Guest check and before frappeapi parses the body. It sets the caller with `frappe.set_user()`; frappeapi puts the session back exactly as it was (user, sid, session data, per-user caches) when the route returns. See "Guest access".
+- A route that returns a werkzeug `Response` streaming an upload works in production. werkzeug's `Request.application` (Frappe's WSGI wrapper) closes `request.files` before the body is sent, which broke it with "I/O operation on closed file"; the route's streams are now detached from `request.files` and close with the response, `direct_passthrough` included.
+- `bytes` and `List[bytes]` File params work whatever the field order (they needed to be the first body field). A text part inside a `List[bytes]` field is a 422 instead of a 500. A `bytes` param is read from the start of the upload.
+- A validation error never contains an `UploadFile`: a file input is `{"filename", "content_type", "size"}` in `errors()` and in the error's `body`, and the file is not read to build the error.
+- `Depends()` (as a default or in `Annotated`) raises `FrappeAPIError` when the route is registered. It was accepted and never solved: the endpoint got the `Depends` object itself.
+- New per-route `max_upload_size` (bytes, the whole request body): a larger body gets `413 {"error_code": "payload_too_large"}` before frappeapi parses it (Frappe has already read it, up to `max_file_size`). See "Upload size" below for the outer limits.
+- A chunked request (no `Content-Length`) that reaches Frappe's size cap is 413; werkzeug cut it silently and it answered 422 "Field required".
+- A multipart body that cannot be parsed (no or wrong boundary, cut short, garbage, a non-UTF-8 part header) is `400 {"detail": "Malformed multipart body"}` instead of 422 "Field required".
+- A browser's empty file input (`filename=""`, no content) is no file: `Optional[UploadFile] = File(None)` is `None` and `File(...)` is missing. A named 0-byte file is still a file.
+- Body parsing errors are rendered by the route (they escaped a non-contract app as an exception), and `HTTPException` sets werkzeug's `code` to its `status_code`.
+
 ## Changes in 0.6.2
 
 - `responses.Response` is the base of `JSONResponse` and `PlainTextResponse`, has `media_type = None` (so `response_class=Response` works with `openapi()`), and is exported as `frappeapi.Response`. Its `content` is bytes or str, as in Starlette; anything else raises `TypeError` (a dict used to become its keys). For a streamed or file body, return a werkzeug `Response`.
@@ -320,7 +334,83 @@ def upload_sheet(file: UploadFile, attachments: Annotated[List[UploadFile], File
     }
 ```
 
-`Optional[UploadFile] = File(None)` is `None` when the file is not sent. Files close when the route returns, or, when the route returns a `Response`, when that response is closed.
+`Optional[UploadFile] = File(None)` is `None` when the file is not sent, or sent empty from a browser's file input. Files close when the route returns, or, when the route returns a werkzeug `Response` (for example `Response(wrap_file(frappe.request.environ, file.file), direct_passthrough=True)` to stream an upload back), when that response has been sent.
+
+- Read the file through `file.file` (`.read()`, `.readline()`): `await file.read()` is not available in a sync route.
+- The filename is the client's, unchanged (`../x`, backslashes, NUL included). Use `werkzeug.utils.secure_filename` before it touches a path.
+- `bytes = File()` also accepts a plain text field as the content, as in FastAPI; a `List[bytes]` field refuses one.
+- A form field named `cmd` makes Frappe dispatch the request to `frappe.handler` instead of the route; `_lang` and `csrf_token` are Frappe's too.
+
+#### Upload size
+
+There are three limits, from the outside in:
+
+1. The proxy: nginx `client_max_body_size` (per `location` if one route needs more or less). It is the only one that refuses a body before the server buffers it.
+2. Frappe: the site's `max_file_size` (else 25 MB) is `request.max_content_length`. Frappe reads, parses and spools the whole body before frappeapi runs, for Guests too; over the cap it answers werkzeug's HTML 413.
+3. The route: `max_upload_size` (bytes, the whole request body, multipart framing included) answers `413 {"error_code": "payload_too_large"}` in the envelope, before the form is validated or a `bytes` param is read:
+
+```python
+@app.post("/items/import", max_upload_size=2 * 1024 * 1024)
+def import_items(file: UploadFile = File(...)) -> dict:
+    ...
+```
+
+`max_upload_size` cannot be larger than Frappe's cap, and it does not stop Frappe's own read: set the proxy limit for a real guard.
+
+### Guest access
+
+Every route refuses a Guest with `401 {"error_code": "unauthenticated"}` unless it is declared with `allow_guest=True`:
+
+```python
+@app.post("/myapp/v1/auth/login", allow_guest=True)
+def login(body: LoginIn) -> LoginOut:
+    ...
+```
+
+The route sees `frappe.session.user` as Frappe set it (session cookie, `Authorization: token`, OAuth).
+
+**What the 401 does not stop.** The Guest check runs before frappeapi parses or validates the body and before any upload is read into a `bytes` param. It does not stop the server from receiving the body: Frappe's `make_form_dict` has already read the whole request into memory and parsed the form (spooling files to disk) before frappeapi runs, for Guests too. Only two limits stop a Guest's large upload: the proxy (nginx `client_max_body_size`, for example a small one on the `location` of the Guest routes) and the site's `max_file_size` (Frappe answers its own HTML 413 above it). See "Upload size".
+
+#### The authenticate hook
+
+An app with its own credentials (for example a token in a custom header) passes an `authenticate` hook instead of marking every route `allow_guest=True`. frappeapi calls it as `authenticate(request)` with the werkzeug request, so a function that takes no argument must be wrapped. It must:
+
+- authenticate only when its own credential is present, and otherwise return without touching the session, so `allow_guest=True` routes work and a user already signed in by a cookie or `Authorization` header stays signed in;
+- set the caller with `frappe.set_user()`;
+- refuse a bad credential by raising an `errors.ApiError` (for example `errors.Unauthenticated`), or an exception the app has a handler for. Anything else is a 500.
+
+```python
+from frappeapi import FrappeAPI, errors
+
+def authenticate(request) -> None:
+    token = request.headers.get("X-MyApp-Token")
+    if not token:
+        return  # no credential: leave the session as Frappe set it (Guest or a cookie user)
+    user = verify(token)  # the app's own check
+    if not user:
+        raise errors.Unauthenticated(_("Invalid token"))
+    frappe.set_user(user)
+
+app = FrappeAPI(title="My API", fastapi_path_format=True, authenticate=authenticate)
+```
+
+An app whose token check takes no argument and resets to Guest first (Mandoob's `resolve_bearer()`) wraps it so that it only runs when its header is sent:
+
+```python
+def authenticate(request) -> None:
+    if request.headers.get("X-Mandoob-Token"):
+        resolve_bearer()  # resets to Guest, then sets the rep only for a live token
+
+app = FrappeAPI(..., authenticate=authenticate)  # not authenticate=resolve_bearer: that is a TypeError (500) on every route
+```
+
+- It runs on every route of the app, `allow_guest=True` ones included.
+- Order: `Accept-Language`, the contract's 426, the hook, the Guest check (401), the size check (413), then frappeapi's body parsing.
+- `frappe.set_user()` empties `frappe.form_dict`; frappeapi gives the route its `form_dict` back after the hook. frappeapi's own parameters come from `frappe.request` either way.
+- The user it sets lasts for that route only. When the route returns (or raises), frappeapi puts the session back exactly as it was before the hook: user, sid, session data and the per-user caches. So Frappe's session refresh (`Session.update()`, the session expiry and `User.last_active`) applies to the cookie session if there was one, and the next request on the same worker never sees the hooked user.
+- Code that runs after the route returns runs as the previous user (Guest, or the cookie user): `frappe.db.after_commit` callbacks, a lazily generated response body (a generator), and Frappe's after-request hooks. Do that work inside the route.
+
+A route that checks a credential frappeapi cannot see beforehand (a webhook signature over the body) must be `allow_guest=True` and keep its own check.
 
 ### Responses
 
@@ -541,6 +631,7 @@ FrappeAPI follows FastAPI's interface. For detailed information, see [FastAPI's 
 - [x] Files as `UploadFile`
 - [x] Optional file uploads
 - [x] Multiple file uploads
+- [x] Per-route upload size (`max_upload_size`)
 
 ### Error Handling
 
@@ -568,7 +659,7 @@ FrappeAPI follows FastAPI's interface. For detailed information, see [FastAPI's 
 ### Planned
 
 - [ ] Rate limiting
-- [ ] Dependencies
+- [ ] Dependencies (`Depends()` is refused at registration until then)
 - [ ] Middleware
 - [ ] Debugging capabilities
 - [ ] Dotted path parameters

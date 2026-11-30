@@ -38,6 +38,10 @@ def _app(name, contract_app):
 	def echo() -> dict:
 		return {"lang": frappe.local.lang, "message": _(MSG)}
 
+	@app.get(f"/{name}/v1/guest-echo", allow_guest=True)  # 0.6.3: a Guest needs allow_guest=True
+	def guest_echo() -> dict:
+		return {"lang": frappe.local.lang, "message": _(MSG)}
+
 	@app.get(f"/{name}/v1/vary")
 	def vary() -> JSONResponse:
 		return JSONResponse(content={}, headers={"Vary": "Origin"})
@@ -164,7 +168,6 @@ def test_rejected_lang_param_still_blocks_the_header():
 	assert _call("/lang/v1/echo", {"Accept-Language": "ar"})["lang"] == "en"
 
 
-def test_guest_header_beats_preferred_language_cookie():
-	frappe.set_user("Guest")
+def test_guest_header_beats_preferred_language_cookie(guest):
 	headers = {"Accept-Language": "ar", "Cookie": "preferred_language=en"}
-	assert _call("/lang/v1/echo", headers) == {"lang": "ar", "message": AR}
+	assert _call("/lang/v1/guest-echo", headers) == {"lang": "ar", "message": AR}

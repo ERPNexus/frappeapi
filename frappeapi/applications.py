@@ -45,6 +45,10 @@ class FrappeAPI:
 		# Feature flag for OpenAPI path style
 		fastapi_path_format: bool = False,
 		contract_app: Optional[str] = None,
+		# Called as authenticate(request) on every route, before the Guest check: when the app's own
+		# credential (a token header) is present, frappe.set_user() the caller; otherwise return.
+		# Raise an errors.ApiError (or an exception the app handles) to refuse.
+		authenticate: Optional[Callable[[WerkzeugRequest], None]] = None,
 	):
 		self.title = title
 		self.summary = summary
@@ -82,6 +86,7 @@ class FrappeAPI:
 			fastapi_path_format=self.fastapi_path_format,
 		)
 		self.router.contract_app = contract_app
+		self.router.authenticate = authenticate
 		from frappeapi import errors
 
 		# Every app: frappeapi's helpers raise ApiError subclasses (resolved by MRO in the route).
@@ -115,6 +120,7 @@ class FrappeAPI:
 		response_class: Type[WerkzeugResponse],
 		allow_guest: bool,
 		xss_safe: bool,
+		max_upload_size: Optional[int],
 	):
 		# router_reg (e.g. self.router.get) creates and registers an APIRoute instance.
 		# This APIRoute instance holds all metadata and the handle_request logic.
@@ -132,6 +138,7 @@ class FrappeAPI:
 			response_class=response_class,
 			allow_guest=allow_guest,  # Frappe specific for @whitelist
 			xss_safe=xss_safe,  # Frappe specific for @whitelist
+			max_upload_size=max_upload_size,
 		)
 
 		# starlette_reg (e.g., _fast_get from fast_routes.py) returns a factory
@@ -195,6 +202,8 @@ class FrappeAPI:
 		# Frappe parameters
 		allow_guest: bool = False,
 		xss_safe: bool = False,
+		# Refuse a request body larger than this many bytes (413) before frappeapi parses it.
+		max_upload_size: Optional[int] = None,
 	):
 		return self._dual(
 			_fast_get,
@@ -209,6 +218,7 @@ class FrappeAPI:
 			response_class=response_class,
 			allow_guest=allow_guest,
 			xss_safe=xss_safe,
+			max_upload_size=max_upload_size,
 		)
 
 	def post(
@@ -225,6 +235,8 @@ class FrappeAPI:
 		# Frappe parameters
 		allow_guest: bool = False,
 		xss_safe: bool = False,
+		# Refuse a request body larger than this many bytes (413) before frappeapi parses it.
+		max_upload_size: Optional[int] = None,
 	):
 		return self._dual(
 			_fast_post,
@@ -239,6 +251,7 @@ class FrappeAPI:
 			response_class=response_class,
 			allow_guest=allow_guest,
 			xss_safe=xss_safe,
+			max_upload_size=max_upload_size,
 		)
 
 	def put(
@@ -255,6 +268,8 @@ class FrappeAPI:
 		# Frappe parameters
 		allow_guest: bool = False,
 		xss_safe: bool = False,
+		# Refuse a request body larger than this many bytes (413) before frappeapi parses it.
+		max_upload_size: Optional[int] = None,
 	):
 		return self._dual(
 			_fast_put,
@@ -269,6 +284,7 @@ class FrappeAPI:
 			response_class=response_class,
 			allow_guest=allow_guest,
 			xss_safe=xss_safe,
+			max_upload_size=max_upload_size,
 		)
 
 	def delete(
@@ -285,6 +301,8 @@ class FrappeAPI:
 		# Frappe parameters
 		allow_guest: bool = False,
 		xss_safe: bool = False,
+		# Refuse a request body larger than this many bytes (413) before frappeapi parses it.
+		max_upload_size: Optional[int] = None,
 	):
 		return self._dual(
 			_fast_delete,
@@ -299,6 +317,7 @@ class FrappeAPI:
 			response_class=response_class,
 			allow_guest=allow_guest,
 			xss_safe=xss_safe,
+			max_upload_size=max_upload_size,
 		)
 
 	def patch(
@@ -315,6 +334,8 @@ class FrappeAPI:
 		# Frappe parameters
 		allow_guest: bool = False,
 		xss_safe: bool = False,
+		# Refuse a request body larger than this many bytes (413) before frappeapi parses it.
+		max_upload_size: Optional[int] = None,
 	):
 		return self._dual(
 			_fast_patch,
@@ -329,6 +350,7 @@ class FrappeAPI:
 			response_class=response_class,
 			allow_guest=allow_guest,
 			xss_safe=xss_safe,
+			max_upload_size=max_upload_size,
 		)
 
 	def options(
@@ -345,6 +367,8 @@ class FrappeAPI:
 		# Frappe parameters
 		allow_guest: bool = False,
 		xss_safe: bool = False,
+		# Refuse a request body larger than this many bytes (413) before frappeapi parses it.
+		max_upload_size: Optional[int] = None,
 	):
 		return self._dual(
 			_fast_options,
@@ -359,6 +383,7 @@ class FrappeAPI:
 			response_class=response_class,
 			allow_guest=allow_guest,
 			xss_safe=xss_safe,
+			max_upload_size=max_upload_size,
 		)
 
 	def head(
@@ -375,6 +400,8 @@ class FrappeAPI:
 		# Frappe parameters
 		allow_guest: bool = False,
 		xss_safe: bool = False,
+		# Refuse a request body larger than this many bytes (413) before frappeapi parses it.
+		max_upload_size: Optional[int] = None,
 	):
 		return self._dual(
 			_fast_head,
@@ -389,6 +416,7 @@ class FrappeAPI:
 			response_class=response_class,
 			allow_guest=allow_guest,
 			xss_safe=xss_safe,
+			max_upload_size=max_upload_size,
 		)
 
 	def exception_handler(self, exc_class: Type[Exception]) -> Callable:

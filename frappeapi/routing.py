@@ -198,31 +198,46 @@ def create_model_field(
 		) from None
 
 
+def _read_upload(upload: UploadFile) -> bytes:
+	"""The whole upload, from its start (a hook may have read frappe.request.files first)."""
+	with suppress(AttributeError, OSError):
+		upload.file.seek(0)
+	return upload.file.read()
+
+
 def _extract_form_body(
 	body_fields: List[ModelField],
 	received_body: FormData,
-) -> Dict[str, Any]:
-	values = {}
-	first_field = body_fields[0]
-	first_field_info = first_field.field_info
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+	"""(values, errors). Each File field's own annotation decides whether its upload is read into
+	bytes, whatever the field order. A text part inside a List[bytes] field is an error."""
+	values: Dict[str, Any] = {}
+	errors: List[Dict[str, Any]] = []
 
 	for field in body_fields:
 		value = _get_multidict_value(field, received_body)
+		info = field.field_info
 
-		if isinstance(first_field_info, params.File) and is_bytes_or_nonable_bytes_annotation(field.field_info.annotation) and isinstance(value, UploadFile):
-			# Synchronously read the file content using the underlying file object
-			value = value.file.read()
-		elif is_bytes_sequence_annotation(field.field_info.annotation) and isinstance(first_field_info, params.File) and value_is_sequence(value):
-			# For sequence types, read each file sequentially
-			assert isinstance(value, sequence_types)  # type: ignore[arg-type]
-			results: List[Union[bytes, str]] = []
-
-			for sub_value in value:
-				# Synchronously read each file and append the content
-				file_content = sub_value.file.read()
-				results.append(file_content)
-
-			value = serialize_sequence_value(field=field, value=results)
+		if isinstance(info, params.File):
+			if is_bytes_or_nonable_bytes_annotation(info.annotation) and isinstance(value, UploadFile):
+				value = _read_upload(value)
+			elif is_bytes_sequence_annotation(info.annotation) and value_is_sequence(value):
+				assert isinstance(value, sequence_types)  # type: ignore[arg-type]
+				results: List[bytes] = []
+				for index, sub_value in enumerate(value):
+					if isinstance(sub_value, UploadFile):
+						results.append(_read_upload(sub_value))
+					else:
+						errors.append(
+							{
+								"type": "value_error",
+								"loc": ("body", field.alias, index),
+								"msg": "Expected a file, received a text field",
+								"input": sub_value,
+								"ctx": {"error": "not a file"},
+							}
+						)
+				value = serialize_sequence_value(field=field, value=results)
 		if value is not None:
 			values[field.alias] = value
 
@@ -230,7 +245,7 @@ def _extract_form_body(
 		if key not in values:
 			values[key] = value
 
-	return values
+	return values, errors
 
 
 def request_body_to_args(
@@ -249,14 +264,23 @@ def request_body_to_args(
 	fields_to_extract: List[ModelField] = body_fields
 	if single_not_embedded_field and lenient_issubclass(first_field.field_info.annotation, BaseModel):
 		fields_to_extract = get_cached_model_fields(first_field.field_info.annotation)
+	extract_errors: List[Dict[str, Any]] = []
 	if isinstance(received_body, FormData):
-		body_to_process = _extract_form_body(fields_to_extract, received_body)
+		body_to_process, extract_errors = _extract_form_body(fields_to_extract, received_body)
+	if extract_errors:
+		# Those fields are not validated again: one clean error each, not a second "bytes" one.
+		errors.extend(extract_errors)
+		if single_not_embedded_field:
+			return {}, errors
+	failed = {error["loc"][1] for error in extract_errors}
 	if single_not_embedded_field:
 		loc: Tuple[str, ...] = ("body",)
 		v_, errors_ = _validate_value_with_model_field(field=first_field, value=body_to_process, values=values, loc=loc)
 		return {first_field.name: v_}, errors_
 
 	for field in body_fields:
+		if field.alias in failed:
+			continue
 		loc = ("body", field.alias)
 		value: Optional[Any] = None
 		if body_to_process is not None:
@@ -378,12 +402,19 @@ def _form_data(request: WerkzeugRequest, uploads: ExitStack) -> FormData:
 	"""The request's form fields and files as FormData. `uploads` closes every file."""
 	if parse_options_header is None:
 		raise RuntimeError("The `python-multipart` library must be installed to use form parsing.")
+	request.get_data()  # cached, so werkzeug parses the form from it (Frappe's make_form_dict did this already)
 	items: List[Tuple[str, Union[str, StarletteUploadFile]]] = list(request.form.items(multi=True))
+	if not items and not request.files:
+		_refuse_malformed_multipart(request)
 	for name, storage in request.files.items(multi=True):
-		uploads.callback(storage.close)  # registered first, so nothing below can leave it open
+		# The stream itself, not storage.close: a returned Response detaches it from the storage.
+		uploads.callback(storage.stream.close)  # registered first, so nothing below can leave it open
+		size = _stream_size(storage.stream)
+		if not storage.filename and not size:
+			continue  # a browser's empty file input (filename="", no content): no file was chosen
 		upload = UploadFile(
 			file=storage.stream,
-			size=_stream_size(storage.stream),
+			size=size,
 			filename=storage.filename,
 			# The part's own headers, as Starlette's parser keeps them: werkzeug decoded them as UTF-8,
 			# so encode them back (latin-1 would refuse a non-Latin filename).
@@ -391,6 +422,106 @@ def _form_data(request: WerkzeugRequest, uploads: ExitStack) -> FormData:
 		)
 		items.append((name, upload))
 	return FormData(items)
+
+
+def _refuse_malformed_multipart(request: WerkzeugRequest) -> None:
+	"""werkzeug parses forms silently: a multipart body it cannot read (no or wrong boundary, cut
+	short, garbage, a non-UTF-8 part header) looks like an empty form, and every field would be
+	'Field required'. Re-parse an empty-looking one strictly; a parse error is a 400."""
+	if request.mimetype != "multipart/form-data":
+		return
+	data = request.get_data()
+	if not data:
+		return
+	from werkzeug.formparser import FormDataParser
+
+	try:
+		FormDataParser(silent=False).parse(io.BytesIO(data), request.mimetype, len(data), request.mimetype_params)
+	except ValueError as e:  # UnicodeDecodeError included
+		raise HTTPException(status_code=400, detail=_("Malformed multipart body")) from e
+
+
+def _describe_uploads(value: Any) -> Any:
+	"""value with every upload replaced by {filename, content_type, size}: a validation error must
+	not dump an UploadFile's internals, nor make jsonable_encoder iterate (read) the file."""
+	if isinstance(value, StarletteUploadFile):
+		return {"filename": value.filename, "content_type": value.content_type, "size": value.size}
+	if isinstance(value, FormData):
+		return FormData([(k, _describe_uploads(v)) for k, v in value.multi_items()])
+	if isinstance(value, dict):
+		return {k: _describe_uploads(v) for k, v in value.items()}
+	if isinstance(value, (list, tuple)):
+		return type(value)(_describe_uploads(v) for v in value)
+	return value
+
+
+_MISSING = object()
+
+
+class _UserState:
+	"""Everything frappe.set_user() changes, captured before an authenticate hook runs and put
+	back exactly afterwards: the session's user, sid and data (the same object Frappe's
+	session_obj.update() persists) and frappe.local's per-user caches."""
+
+	_LOCALS = (
+		"cache",
+		"form_dict",
+		"jenv_restricted",
+		"jenv_unrestricted",
+		"role_permissions",
+		"new_doc_templates",
+		"user_perms",
+	)
+	_SESSION = ("user", "sid", "data")
+
+	def __init__(self) -> None:
+		self.session = getattr(frappe.local, "session", None)
+		self.session_items = (
+			{k: self.session.get(k, _MISSING) for k in self._SESSION} if self.session is not None else {}
+		)
+		self.locals = {k: getattr(frappe.local, k, _MISSING) for k in self._LOCALS}
+		self.form_dict = self.locals["form_dict"] if self.locals["form_dict"] is not _MISSING else frappe._dict()
+
+	def restore(self) -> None:
+		if self.session is not None:
+			frappe.local.session = self.session
+			for key, value in self.session_items.items():
+				if value is _MISSING:
+					self.session.pop(key, None)
+				else:
+					self.session[key] = value
+		for key, value in self.locals.items():
+			if value is _MISSING:
+				with suppress(AttributeError):
+					delattr(frappe.local, key)
+			else:
+				setattr(frappe.local, key, value)
+
+
+def _session_user() -> Optional[str]:
+	return getattr(getattr(frappe.local, "session", None), "user", None)
+
+
+def _hand_over_uploads(request: WerkzeugRequest, body: Any, response: WerkzeugResponse, uploads: ExitStack) -> None:
+	"""A returned Response may still read an upload (a streamed body): the files close with the
+	response, after it was sent. werkzeug's Request.application (Frappe's WSGI wrapper) closes every
+	request.files entry as soon as the app returns, before the server iterates the body, so the
+	route's streams are detached from their FileStorage first: werkzeug then closes a stand-in."""
+	from werkzeug.wsgi import ClosingIterator
+
+	stack = uploads.pop_all()
+	if not isinstance(body, FormData) or not request.files:
+		stack.close()  # nothing was uploaded (or only empty inputs): leave the response untouched
+		return
+	handed = {id(v.file) for _k, v in body.multi_items() if isinstance(v, StarletteUploadFile)}
+	for _name, storage in request.files.items(multi=True):
+		if id(storage.stream) in handed:
+			storage.stream = io.BytesIO()
+	response.call_on_close(stack.close)
+	if response.direct_passthrough:
+		# Only when there are uploads: wrapping hides a FileWrapper from wsgi.file_wrapper (sendfile).
+		# werkzeug hands a passthrough body to the server as it is and never calls response.close().
+		response.response = ClosingIterator(response.response, stack.close)
 
 
 def _stream_size(stream) -> Optional[int]:
@@ -449,6 +580,7 @@ def _json_body(request: WerkzeugRequest) -> Tuple[Optional[Dict[str, Any]], Any]
 
 class APIRoute(FastAPIRoute):
 	contract_app: Optional[str] = None
+	authenticate: Optional[Callable[[WerkzeugRequest], None]] = None
 
 	def __init__(
 		self,
@@ -487,8 +619,14 @@ class APIRoute(FastAPIRoute):
 		fastapi_path_format_flag: bool = False,
 		# The FastAPI-style path template provided by the user, e.g., "/items/{item_id}"
 		user_defined_fastapi_path_segment: Optional[str] = None,
+		# False: a Guest session gets 401 before frappeapi parses or validates the body.
+		allow_guest: bool = False,
+		# Bytes; a larger request body gets 413 before frappeapi parses it. None: Frappe's cap only.
+		max_upload_size: Optional[int] = None,
 	):
 		self.endpoint = endpoint
+		self.allow_guest = allow_guest
+		self.max_upload_size = max_upload_size
 		self.fastapi_path_format_flag = fastapi_path_format_flag
 		self.user_defined_fastapi_path_segment = user_defined_fastapi_path_segment
 
@@ -609,6 +747,13 @@ class APIRoute(FastAPIRoute):
 				0,
 				get_parameterless_sub_dependant(depends=depends, path=self.path_format),
 			)
+		if self.dependant.dependencies:
+			# Never solved: the endpoint would get the Depends object itself, and an auth or file
+			# check placed in a dependency would silently not run.
+			raise FrappeAPIError(
+				f"{self.name}: Depends() is not supported by frappeapi yet; "
+				"call the dependency inside the endpoint instead."
+			)
 
 		self._flat_dependant = get_flat_dependant(self.dependant)
 		self._embed_body_fields = _should_embed_body_fields(self._flat_dependant.body_params)
@@ -638,9 +783,17 @@ class APIRoute(FastAPIRoute):
 	def _handle_request(self) -> WerkzeugResponse:
 		self._warn_dotted_path_template()
 		request = frappe.request
-		with ExitStack() as uploads:  # closes the uploaded files, unless a returned Response took them
-			body, body_for_error = self._parse_body(request, uploads)
-			response = self._call_endpoint(request, body, body_for_error, uploads)
+		saved = _UserState() if self.authenticate else None
+		try:
+			with ExitStack() as uploads:  # closes the uploaded files, unless a returned Response took them
+				response = self._call_endpoint(request, uploads, saved)
+		finally:
+			# A user the app's authenticate hook set lasts for this route only. The session is put
+			# back exactly (user, sid, data and the per-user caches): frappe.set_user(before) would
+			# leave sid=user and empty data, which Session.update() then writes over the real
+			# cookie session's cache entry, and it skips the session's expiry refresh.
+			if saved is not None:
+				saved.restore()
 		if response is None:
 			import traceback
 
@@ -669,6 +822,35 @@ class APIRoute(FastAPIRoute):
 				stacklevel=4,  # the caller of handle_request
 			)
 
+	def _refuse_guest(self) -> None:
+		"""allow_guest=False: a Guest gets 401 before frappeapi parses or validates the body (Frappe's
+		make_form_dict has already buffered and parsed it; only the proxy and max_file_size stop that). Runs inside
+		contract.run, so an outdated client gets its 426 first, and the 401 carries the contract
+		headers. No session at all counts as Guest."""
+		if self.allow_guest:
+			return
+		user = _session_user()
+		if not user or user == "Guest":
+			from frappeapi.errors import Unauthenticated
+
+			raise Unauthenticated(_("Authentication required"))
+
+	def _refuse_too_large(self, request: WerkzeugRequest) -> None:
+		"""413 for a body over the route's max_upload_size, and for a chunked body werkzeug cut at
+		Frappe's max_content_length (it truncates silently; the form would then look empty)."""
+		if not self.body_field and self.max_upload_size is None:
+			return
+		size, cap = request.content_length, request.max_content_length
+		if size is None:  # no Content-Length (Transfer-Encoding: chunked): Frappe already read it
+			size = len(request.get_data())
+			if cap is not None and size >= cap:
+				size = cap + 1  # werkzeug stopped reading at the cap; a body of exactly the cap looks the same
+		over_cap = cap is not None and size > cap
+		if over_cap or (self.max_upload_size is not None and size > self.max_upload_size):
+			from frappeapi.errors import PayloadTooLarge
+
+			raise PayloadTooLarge(_("The request is too large"))
+
 	def _parse_body(self, request: WerkzeugRequest, uploads: ExitStack) -> Tuple[Any, Any]:
 		"""(body to validate, body to report in a RequestValidationError). Raises HTTPException(400)
 		for a body that cannot be read."""
@@ -687,10 +869,18 @@ class APIRoute(FastAPIRoute):
 			) from e
 
 	def _call_endpoint(
-		self, request: WerkzeugRequest, body: Any, body_for_error: Any, uploads: ExitStack
+		self, request: WerkzeugRequest, uploads: ExitStack, saved: Optional["_UserState"] = None
 	) -> Optional[WerkzeugResponse]:
+		"""Parse, validate, call and serialize; every error, body parsing included, is rendered here."""
 		with ExitStack() as exit_stack_validation:
 			try:
+				if self.authenticate:
+					self.authenticate(request)  # before the Guest check, and before frappeapi parses the body
+					if saved is not None:
+						frappe.local.form_dict = saved.form_dict  # frappe.set_user() empties it: request data
+				self._refuse_guest()
+				self._refuse_too_large(request)
+				body, body_for_error = self._parse_body(request, uploads)
 				solved_result = parse_and_validate_request(
 					request=request,
 					dependant=self.dependant,
@@ -699,11 +889,13 @@ class APIRoute(FastAPIRoute):
 					embed_body_fields=self._embed_body_fields,
 				)
 				if solved_result.errors:
-					raise RequestValidationError(solved_result.errors, body=body_for_error)
+					raise RequestValidationError(
+						[_describe_uploads(error) for error in solved_result.errors],
+						body=_describe_uploads(body_for_error),
+					)
 				raw_response = self.endpoint(**solved_result.values)
 				if isinstance(raw_response, WerkzeugResponse):
-					# Its body may still read an upload (a stream): the files close with the response.
-					raw_response.call_on_close(uploads.pop_all().close)
+					_hand_over_uploads(request, body, raw_response, uploads)
 					return raw_response
 				return self._serialize(raw_response, solved_result.response)
 			except Exception as exc:
@@ -745,16 +937,17 @@ class APIRoute(FastAPIRoute):
 		):
 			if isinstance(exc, cls):
 				return (self.exception_handlers.get(cls) or default)(request, exc)
-		handler = self.exception_handlers.get(type(exc))
-		if not handler:
-			from frappeapi.errors import ApiError
+		from frappeapi.errors import ApiError, handle as handle_api_error
 
-			# MRO fallback: ApiError subclasses everywhere; any exception in a contract app
-			# (e.g. a frappe.ValidationError subclass first imported mid-request).
-			# Opt-out apps keep the exact-type lookup, so their responses are unchanged.
-			if isinstance(exc, ApiError) or self.contract_app:
-				handlers = self.exception_handlers
-				handler = next((handlers[c] for c in type(exc).__mro__ if handlers.get(c)), None)
+		handler = self.exception_handlers.get(type(exc))
+		# MRO fallback: ApiError subclasses everywhere; any exception in a contract app
+		# (e.g. a frappe.ValidationError subclass first imported mid-request).
+		# Opt-out apps keep the exact-type lookup, so their responses are unchanged.
+		if not handler and (isinstance(exc, ApiError) or self.contract_app):
+			handlers = self.exception_handlers
+			handler = next((handlers[c] for c in type(exc).__mro__ if handlers.get(c)), None)
+		if not handler and isinstance(exc, ApiError):
+			handler = handle_api_error  # a route built without FrappeAPI (no default ApiError handler)
 		if handler:
 			return handler(request, exc)
 		# Unhandled: a 500.
@@ -792,6 +985,7 @@ class APIRouter:
 		self.routes: List[APIRoute] = []
 		self.exception_handlers = exception_handlers
 		self.contract_app: Optional[str] = None
+		self.authenticate: Optional[Callable[[WerkzeugRequest], None]] = None
 		self.title = title
 		self.version = version
 		self.openapi_version = openapi_version
@@ -855,6 +1049,8 @@ class APIRouter:
 		# Frappe parameters
 		allow_guest: bool = False,
 		xss_safe: bool = False,
+		# Refuse a request body larger than this many bytes (413) before frappeapi parses it.
+		max_upload_size: Optional[int] = None,
 	):
 		def decorator(func: Callable):
 			# Register the route
@@ -873,16 +1069,23 @@ class APIRouter:
 				response_class=current_response_class,
 				fastapi_path_format_flag=self.fastapi_path_format,
 				user_defined_fastapi_path_segment=path,
+				allow_guest=allow_guest,
+				max_upload_size=max_upload_size,
 			)
 			route.contract_app = self.contract_app
+			route.authenticate = self.authenticate
 			self.routes.append(route)
 
-			# When the route is called, it will be handled by the route's handle_request method
-			@whitelist(methods=methods, allow_guest=allow_guest, xss_safe=xss_safe)
 			def wrapper(*args, **kwargs):
 				return route.handle_request(*args, **kwargs)
 
-			return wrapper
+			if self.fastapi_path_format:
+				# The patched frappe.api.handle calls the route; the module keeps the plain function,
+				# so whitelisting this wrapper would only add an unreachable guest method.
+				return wrapper
+			# Dotted path: whitelisted for Guests too, the route itself refuses a Guest (401 in the
+			# envelope, like a FastAPI-style route), instead of Frappe's 403 page before frappeapi runs.
+			return whitelist(methods=methods, allow_guest=True, xss_safe=xss_safe)(wrapper)
 
 		return decorator
 
@@ -900,6 +1103,8 @@ class APIRouter:
 		# Frappe parameters
 		allow_guest: bool = False,
 		xss_safe: bool = False,
+		# Refuse a request body larger than this many bytes (413) before frappeapi parses it.
+		max_upload_size: Optional[int] = None,
 	):
 		return self.api_route(
 			path=path,
@@ -913,6 +1118,7 @@ class APIRouter:
 			response_class=response_class,
 			allow_guest=allow_guest,
 			xss_safe=xss_safe,
+			max_upload_size=max_upload_size,
 		)
 
 	def post(
@@ -929,6 +1135,8 @@ class APIRouter:
 		# Frappe parameters
 		allow_guest: bool = False,
 		xss_safe: bool = False,
+		# Refuse a request body larger than this many bytes (413) before frappeapi parses it.
+		max_upload_size: Optional[int] = None,
 	):
 		return self.api_route(
 			path=path,
@@ -942,6 +1150,7 @@ class APIRouter:
 			response_class=response_class,
 			allow_guest=allow_guest,
 			xss_safe=xss_safe,
+			max_upload_size=max_upload_size,
 		)
 
 	def put(
@@ -958,6 +1167,8 @@ class APIRouter:
 		# Frappe parameters
 		allow_guest: bool = False,
 		xss_safe: bool = False,
+		# Refuse a request body larger than this many bytes (413) before frappeapi parses it.
+		max_upload_size: Optional[int] = None,
 	):
 		return self.api_route(
 			path=path,
@@ -971,6 +1182,7 @@ class APIRouter:
 			response_class=response_class,
 			allow_guest=allow_guest,
 			xss_safe=xss_safe,
+			max_upload_size=max_upload_size,
 		)
 
 	def delete(
@@ -987,6 +1199,8 @@ class APIRouter:
 		# Frappe parameters
 		allow_guest: bool = False,
 		xss_safe: bool = False,
+		# Refuse a request body larger than this many bytes (413) before frappeapi parses it.
+		max_upload_size: Optional[int] = None,
 	):
 		return self.api_route(
 			path=path,
@@ -1000,6 +1214,7 @@ class APIRouter:
 			response_class=response_class,
 			allow_guest=allow_guest,
 			xss_safe=xss_safe,
+			max_upload_size=max_upload_size,
 		)
 
 	def patch(
@@ -1016,6 +1231,8 @@ class APIRouter:
 		# Frappe parameters
 		allow_guest: bool = False,
 		xss_safe: bool = False,
+		# Refuse a request body larger than this many bytes (413) before frappeapi parses it.
+		max_upload_size: Optional[int] = None,
 	):
 		return self.api_route(
 			path=path,
@@ -1029,6 +1246,7 @@ class APIRouter:
 			response_class=response_class,
 			allow_guest=allow_guest,
 			xss_safe=xss_safe,
+			max_upload_size=max_upload_size,
 		)
 
 	def options(
@@ -1045,6 +1263,8 @@ class APIRouter:
 		# Frappe parameters
 		allow_guest: bool = False,
 		xss_safe: bool = False,
+		# Refuse a request body larger than this many bytes (413) before frappeapi parses it.
+		max_upload_size: Optional[int] = None,
 	):
 		return self.api_route(
 			path=path,
@@ -1058,6 +1278,7 @@ class APIRouter:
 			response_class=response_class,
 			allow_guest=allow_guest,
 			xss_safe=xss_safe,
+			max_upload_size=max_upload_size,
 		)
 
 	def head(
@@ -1074,6 +1295,8 @@ class APIRouter:
 		# Frappe parameters
 		allow_guest: bool = False,
 		xss_safe: bool = False,
+		# Refuse a request body larger than this many bytes (413) before frappeapi parses it.
+		max_upload_size: Optional[int] = None,
 	):
 		return self.api_route(
 			path=path,
@@ -1087,4 +1310,5 @@ class APIRouter:
 			response_class=response_class,
 			allow_guest=allow_guest,
 			xss_safe=xss_safe,
+			max_upload_size=max_upload_size,
 		)

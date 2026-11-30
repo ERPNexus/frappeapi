@@ -158,3 +158,28 @@ def test_json_and_text_accessors():
 	assert t.text == "5"
 	t.text = 6
 	assert t.get_data() == b"6"
+
+
+@app.post("/responses/json-body")
+def json_body(body: dict) -> dict:
+	return body
+
+
+def test_a_body_parse_error_is_rendered_in_a_non_contract_app(monkeypatch):
+	"""Body parsing runs inside the route's handled try: its 400 is a response, not an exception."""
+
+	def unreadable(request):
+		raise OSError("client went away")
+
+	monkeypatch.setattr("frappeapi.routing._json_body", unreadable)
+	r = call_route(app, "/responses/json-body", "POST", "{}", headers={"Content-Type": "application/json"})
+	assert r.status_code == 400
+	assert json.loads(r.get_data()) == {"detail": "There was an error parsing the body or handling files."}
+
+
+def test_http_exception_carries_its_code():
+	from frappeapi.exceptions import HTTPException
+
+	exc = HTTPException(status_code=400, detail="bad")
+	assert exc.code == 400
+	assert exc.get_response().status_code == 400
