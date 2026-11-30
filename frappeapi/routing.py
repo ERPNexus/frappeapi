@@ -455,6 +455,49 @@ def _describe_uploads(value: Any) -> Any:
 	return value
 
 
+_MISSING = object()
+
+
+class _UserState:
+	"""Everything frappe.set_user() changes, captured before an authenticate hook runs and put
+	back exactly afterwards: the session's user, sid and data (the same object Frappe's
+	session_obj.update() persists) and frappe.local's per-user caches."""
+
+	_LOCALS = (
+		"cache",
+		"form_dict",
+		"jenv_restricted",
+		"jenv_unrestricted",
+		"role_permissions",
+		"new_doc_templates",
+		"user_perms",
+	)
+	_SESSION = ("user", "sid", "data")
+
+	def __init__(self) -> None:
+		self.session = getattr(frappe.local, "session", None)
+		self.session_items = (
+			{k: self.session.get(k, _MISSING) for k in self._SESSION} if self.session is not None else {}
+		)
+		self.locals = {k: getattr(frappe.local, k, _MISSING) for k in self._LOCALS}
+		self.form_dict = self.locals["form_dict"] if self.locals["form_dict"] is not _MISSING else frappe._dict()
+
+	def restore(self) -> None:
+		if self.session is not None:
+			frappe.local.session = self.session
+			for key, value in self.session_items.items():
+				if value is _MISSING:
+					self.session.pop(key, None)
+				else:
+					self.session[key] = value
+		for key, value in self.locals.items():
+			if value is _MISSING:
+				with suppress(AttributeError):
+					delattr(frappe.local, key)
+			else:
+				setattr(frappe.local, key, value)
+
+
 def _session_user() -> Optional[str]:
 	return getattr(getattr(frappe.local, "session", None), "user", None)
 
@@ -737,15 +780,17 @@ class APIRoute(FastAPIRoute):
 	def _handle_request(self) -> WerkzeugResponse:
 		self._warn_dotted_path_template()
 		request = frappe.request
-		before = _session_user()
+		saved = _UserState() if self.authenticate else None
 		try:
 			with ExitStack() as uploads:  # closes the uploaded files, unless a returned Response took them
-				response = self._call_endpoint(request, uploads)
+				response = self._call_endpoint(request, uploads, saved)
 		finally:
-			# A user the app's authenticate hook set lasts for this route only: never for a later
-			# request served by the same worker and frappe.local (Frappe also re-inits it per request).
-			if self.authenticate and before and _session_user() != before:
-				frappe.set_user(before)
+			# A user the app's authenticate hook set lasts for this route only. The session is put
+			# back exactly (user, sid, data and the per-user caches): frappe.set_user(before) would
+			# leave sid=user and empty data, which Session.update() then writes over the real
+			# cookie session's cache entry, and it skips the session's expiry refresh.
+			if saved is not None:
+				saved.restore()
 		if response is None:
 			import traceback
 
@@ -819,12 +864,16 @@ class APIRoute(FastAPIRoute):
 				status_code=400, detail=_("There was an error parsing the body or handling files.")
 			) from e
 
-	def _call_endpoint(self, request: WerkzeugRequest, uploads: ExitStack) -> Optional[WerkzeugResponse]:
+	def _call_endpoint(
+		self, request: WerkzeugRequest, uploads: ExitStack, saved: Optional["_UserState"] = None
+	) -> Optional[WerkzeugResponse]:
 		"""Parse, validate, call and serialize; every error, body parsing included, is rendered here."""
 		with ExitStack() as exit_stack_validation:
 			try:
 				if self.authenticate:
-					self.authenticate(request)  # before the Guest check and before the body is read
+					self.authenticate(request)  # before the Guest check, and before frappeapi parses the body
+					if saved is not None:
+						frappe.local.form_dict = saved.form_dict  # frappe.set_user() empties it: request data
 				self._refuse_guest()
 				self._refuse_too_large(request)
 				body, body_for_error = self._parse_body(request, uploads)

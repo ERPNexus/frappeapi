@@ -307,3 +307,97 @@ def test_a_hooked_user_does_not_leak_into_the_next_request(guest):
 	assert r.status_code == 401
 	assert SEEN_USERS == ["Administrator"]
 	assert frappe.session.user == "Guest"
+
+
+# --- the restore puts back the whole session, not set_user(before) (review I1, M2) ---
+
+
+def mandoob_like(request):
+	"""Like Mandoob's resolve_bearer: reset to Guest first, then the token's user."""
+	frappe.set_user("Guest")
+	token = request.headers.get("X-App-Token")
+	if token == "raise":
+		frappe.set_user("Administrator")
+		raise errors.Unauthenticated("hook raised after set_user")
+	if token == "good-token":
+		frappe.set_user("Administrator")
+
+
+resetting = FrappeAPI(title="guest-resetting", fastapi_path_format=True, authenticate=mandoob_like)
+
+
+@resetting.get("/guest-resetting/whoami", allow_guest=True)
+def resetting_whoami() -> dict:
+	return {"user": frappe.session.user, "form_dict": dict(frappe.form_dict)}
+
+
+@resetting.get("/guest-resetting/boom")
+def resetting_boom() -> dict:
+	raise RuntimeError("boom")
+
+
+@pytest.fixture
+def cookie_session():
+	"""A real frappe.sessions.Session for Administrator, as a cookie request has one."""
+	from frappe.sessions import Session
+
+	frappe.local.request = EnvironBuilder(path="/").get_request()
+	frappe.local.request_ip = "127.0.0.1"
+	frappe.local.form_dict = frappe._dict()
+	obj = Session(user="Administrator", resume=False, full_name="Administrator", user_type="System User")
+	frappe.local.session_obj = obj
+	try:
+		yield obj
+	finally:
+		frappe.cache.hdel("session", obj.sid)
+		frappe.set_user("Administrator")
+
+
+def _state():
+	s = frappe.local.session
+	return s, s.user, s.sid, s.data, dict(s.data)
+
+
+@pytest.mark.parametrize("token", [None, "good-token", "raise"])
+def test_the_hook_restores_a_cookie_session_exactly(cookie_session, token):
+	session, user, sid, data, data_copy = _state()
+	assert user == "Administrator" and sid == cookie_session.sid and data_copy
+	headers = {"X-App-Token": token} if token else {}
+	call_route(resetting, "/guest-resetting/whoami", headers=headers)
+	assert frappe.local.session is session
+	assert (frappe.session.user, frappe.session.sid) == ("Administrator", cookie_session.sid)
+	assert frappe.session.data is data and dict(frappe.session.data) == data_copy
+	assert cookie_session.data is frappe.local.session  # Session.update() writes this object
+
+
+def test_a_route_error_after_the_hook_restores_the_session(cookie_session):
+	session, _user, sid, data, _copy = _state()
+	r = call_route(resetting, "/guest-resetting/boom", headers={"X-App-Token": "good-token"})
+	assert r.status_code == 500
+	assert frappe.local.session is session and frappe.session.sid == sid and frappe.session.data is data
+
+
+def test_a_hook_error_after_set_user_is_rendered_and_restored(guest):
+	r = call_route(resetting, "/guest-resetting/whoami", headers={"X-App-Token": "raise"})
+	assert r.status_code == 401
+	assert json.loads(r.get_data())["message"] == "hook raised after set_user"
+	assert frappe.session.user == "Guest"
+
+
+def test_the_hook_keeps_form_dict_for_the_route(guest):
+	frappe.local.form_dict = frappe._dict(x="1")
+	route = next(r for r in resetting.router.routes if r.user_defined_fastapi_path_segment == "/guest-resetting/whoami")
+	frappe.local.request = EnvironBuilder(path="/api/guest-resetting/whoami", query_string="x=1").get_request()
+	frappe.local.request.path_params = {}
+	r = route.handle_request()
+	assert json.loads(r.get_data()) == {"user": "Guest", "form_dict": {"x": "1"}}
+
+
+def test_no_session_user_before_the_hook_is_restored_too():
+	saved = frappe.local.session.user
+	frappe.local.session.user = None
+	try:
+		call_route(hooked, "/guest-hooked/public", headers={"X-App-Token": "good-token"})
+		assert frappe.local.session.user is None
+	finally:
+		frappe.set_user(saved)
