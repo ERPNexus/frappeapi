@@ -65,7 +65,6 @@ from werkzeug.wrappers import (
 	Request as WerkzeugRequest,
 	Response as WerkzeugResponse,
 )
-from werkzeug.wsgi import ClosingIterator
 
 from frappeapi.exception_handler import (
 	http_exception_handler,
@@ -461,6 +460,8 @@ def _hand_over_uploads(request: WerkzeugRequest, body: Any, response: WerkzeugRe
 	response, after it was sent. werkzeug's Request.application (Frappe's WSGI wrapper) closes every
 	request.files entry as soon as the app returns, before the server iterates the body, so the
 	route's streams are detached from their FileStorage first: werkzeug then closes a stand-in."""
+	from werkzeug.wsgi import ClosingIterator
+
 	stack = uploads.pop_all()
 	if isinstance(body, FormData):
 		handed = {id(v.file) for _k, v in body.multi_items() if isinstance(v, StarletteUploadFile)}
@@ -872,14 +873,12 @@ class APIRoute(FastAPIRoute):
 		from frappeapi.errors import ApiError, handle as handle_api_error
 
 		handler = self.exception_handlers.get(type(exc))
-		if not handler:
-
-			# MRO fallback: ApiError subclasses everywhere; any exception in a contract app
-			# (e.g. a frappe.ValidationError subclass first imported mid-request).
-			# Opt-out apps keep the exact-type lookup, so their responses are unchanged.
-			if isinstance(exc, ApiError) or self.contract_app:
-				handlers = self.exception_handlers
-				handler = next((handlers[c] for c in type(exc).__mro__ if handlers.get(c)), None)
+		# MRO fallback: ApiError subclasses everywhere; any exception in a contract app
+		# (e.g. a frappe.ValidationError subclass first imported mid-request).
+		# Opt-out apps keep the exact-type lookup, so their responses are unchanged.
+		if not handler and (isinstance(exc, ApiError) or self.contract_app):
+			handlers = self.exception_handlers
+			handler = next((handlers[c] for c in type(exc).__mro__ if handlers.get(c)), None)
 		if not handler and isinstance(exc, ApiError):
 			handler = handle_api_error  # a route built without FrappeAPI (no default ApiError handler)
 		if handler:

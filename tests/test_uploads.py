@@ -306,7 +306,9 @@ def test_bytes_are_read_from_the_start_even_after_someone_read_the_stream():
 	from werkzeug.test import EnvironBuilder
 
 	route = next(r for r in app.router.routes if r.user_defined_fastapi_path_segment == "/uploads/raw")
-	frappe.local.request = EnvironBuilder(path="/api/uploads/raw", method="POST", data={"file": _file(b"12345")}).get_request()
+	frappe.local.request = EnvironBuilder(
+		path="/api/uploads/raw", method="POST", data={"file": _file(b"12345")}
+	).get_request()
 	frappe.local.request.path_params = {}
 	frappe.local.form_dict = frappe._dict()
 	frappe.local.request.files["file"].read()  # e.g. a before_request hook
@@ -431,7 +433,7 @@ _PART = b'--B\r\nContent-Disposition: form-data; name="file"; filename="a.bin"\r
 
 
 @pytest.mark.parametrize(
-	"content_type,body",
+	("content_type", "body"),
 	[
 		("multipart/form-data", _PART),  # no boundary
 		("multipart/form-data; boundary=C", _PART),  # wrong boundary
@@ -448,11 +450,16 @@ def test_malformed_multipart_is_400(content_type, body):
 
 
 def test_an_empty_multipart_form_is_not_malformed():
-	r = call_route(app, "/uploads/optional-only", "POST", b"--B--\r\n", headers={"Content-Type": "multipart/form-data; boundary=B"})
+	r = call_route(
+		app, "/uploads/optional-only", "POST", b"--B--\r\n", headers={"Content-Type": "multipart/form-data; boundary=B"}
+	)
 	assert r.status_code == 200, r.get_data()
 
 
-_EMPTY_INPUT = b'--B\r\nContent-Disposition: form-data; name="file"; filename=""\r\nContent-Type: application/octet-stream\r\n\r\n\r\n'
+_EMPTY_INPUT = (
+	b'--B\r\nContent-Disposition: form-data; name="file"; filename=""\r\n'
+	b"Content-Type: application/octet-stream\r\n\r\n\r\n"
+)
 
 
 def test_an_empty_file_input_is_none_for_an_optional_file():
@@ -464,7 +471,13 @@ def test_an_empty_file_input_is_none_for_an_optional_file():
 
 
 def test_an_empty_file_input_is_missing_for_a_required_file():
-	r = call_route(app, "/uploads/one", "POST", _EMPTY_INPUT + b"--B--\r\n", headers={"Content-Type": "multipart/form-data; boundary=B"})
+	r = call_route(
+		app,
+		"/uploads/one",
+		"POST",
+		_EMPTY_INPUT + b"--B--\r\n",
+		headers={"Content-Type": "multipart/form-data; boundary=B"},
+	)
 	assert r.status_code == 422
 	assert json.loads(r.get_data())["detail"][0]["type"] == "missing"
 

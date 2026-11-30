@@ -86,7 +86,8 @@ def test_guest_is_refused_on_a_default_route_before_the_body_is_read(guest):
 		"data": None,
 	}
 	assert not SpyStream.touched  # the body was never read
-	assert "form" not in frappe.local.request.__dict__ and "files" not in frappe.local.request.__dict__
+	assert "form" not in frappe.local.request.__dict__
+	assert "files" not in frappe.local.request.__dict__
 	assert CALLS == []
 
 
