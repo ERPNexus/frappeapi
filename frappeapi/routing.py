@@ -455,6 +455,10 @@ def _describe_uploads(value: Any) -> Any:
 	return value
 
 
+def _session_user() -> Optional[str]:
+	return getattr(getattr(frappe.local, "session", None), "user", None)
+
+
 def _hand_over_uploads(request: WerkzeugRequest, body: Any, response: WerkzeugResponse, uploads: ExitStack) -> None:
 	"""A returned Response may still read an upload (a streamed body): the files close with the
 	response, after it was sent. werkzeug's Request.application (Frappe's WSGI wrapper) closes every
@@ -530,6 +534,7 @@ def _json_body(request: WerkzeugRequest) -> Tuple[Optional[Dict[str, Any]], Any]
 
 class APIRoute(FastAPIRoute):
 	contract_app: Optional[str] = None
+	authenticate: Optional[Callable[[WerkzeugRequest], None]] = None
 
 	def __init__(
 		self,
@@ -732,8 +737,15 @@ class APIRoute(FastAPIRoute):
 	def _handle_request(self) -> WerkzeugResponse:
 		self._warn_dotted_path_template()
 		request = frappe.request
-		with ExitStack() as uploads:  # closes the uploaded files, unless a returned Response took them
-			response = self._call_endpoint(request, uploads)
+		before = _session_user()
+		try:
+			with ExitStack() as uploads:  # closes the uploaded files, unless a returned Response took them
+				response = self._call_endpoint(request, uploads)
+		finally:
+			# A user the app's authenticate hook set lasts for this route only: never for a later
+			# request served by the same worker and frappe.local (Frappe also re-inits it per request).
+			if self.authenticate and before and _session_user() != before:
+				frappe.set_user(before)
 		if response is None:
 			import traceback
 
@@ -768,7 +780,7 @@ class APIRoute(FastAPIRoute):
 		headers. No session at all counts as Guest."""
 		if self.allow_guest:
 			return
-		user = getattr(getattr(frappe.local, "session", None), "user", None)
+		user = _session_user()
 		if not user or user == "Guest":
 			from frappeapi.errors import Unauthenticated
 
@@ -811,6 +823,8 @@ class APIRoute(FastAPIRoute):
 		"""Parse, validate, call and serialize; every error, body parsing included, is rendered here."""
 		with ExitStack() as exit_stack_validation:
 			try:
+				if self.authenticate:
+					self.authenticate(request)  # before the Guest check and before the body is read
 				self._refuse_guest()
 				self._refuse_too_large(request)
 				body, body_for_error = self._parse_body(request, uploads)
@@ -918,6 +932,7 @@ class APIRouter:
 		self.routes: List[APIRoute] = []
 		self.exception_handlers = exception_handlers
 		self.contract_app: Optional[str] = None
+		self.authenticate: Optional[Callable[[WerkzeugRequest], None]] = None
 		self.title = title
 		self.version = version
 		self.openapi_version = openapi_version
@@ -1005,6 +1020,7 @@ class APIRouter:
 				max_upload_size=max_upload_size,
 			)
 			route.contract_app = self.contract_app
+			route.authenticate = self.authenticate
 			self.routes.append(route)
 
 			# When the route is called, it will be handled by the route's handle_request method.

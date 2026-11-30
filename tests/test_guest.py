@@ -11,7 +11,7 @@ from conftest import call_route, release
 from fastapi import File, UploadFile
 from werkzeug.test import EnvironBuilder
 
-from frappeapi import FrappeAPI
+from frappeapi import FrappeAPI, errors
 
 app = FrappeAPI(title="guest", fastapi_path_format=True)
 CALLS = []
@@ -211,3 +211,99 @@ def test_dotted_logged_in_user_is_unaffected():
 	r = _dotted("dotted_private")
 	assert r.status_code == 200, r.get_data()
 	assert json.loads(r.get_data()) == {"user": "Administrator"}
+
+
+# --- an app's own authenticate hook (0.6.3) ---
+
+TOKENS = {"good-token": "Administrator"}
+SEEN_USERS = []
+
+
+def _authenticate(request):
+	"""As an app would: authenticate only when its credential is present, else return."""
+	token = request.headers.get("X-App-Token")
+	if not token:
+		return
+	user = TOKENS.get(token)
+	if not user:
+		raise frappe.AuthenticationError("Bad token")
+	frappe.set_user(user)
+
+
+hooked = FrappeAPI(title="guest-hooked", fastapi_path_format=True, authenticate=_authenticate)
+hooked.exception_handler(frappe.AuthenticationError)(
+	lambda request, exc: errors.envelope("invalid_token", str(exc), 401)
+)
+
+
+@hooked.post("/guest-hooked/private")
+def hooked_private(file: UploadFile = File(...)) -> dict:
+	SEEN_USERS.append(frappe.session.user)
+	return {"user": frappe.session.user}
+
+
+@hooked.get("/guest-hooked/public", allow_guest=True)
+def hooked_public() -> dict:
+	return {"user": frappe.session.user}
+
+
+def test_hook_that_sets_the_user_lets_a_default_route_through(guest):
+	r = call_route(hooked, "/guest-hooked/private", "POST", {"file": _file()}, headers={"X-App-Token": "good-token"})
+	assert r.status_code == 200, r.get_data()
+	assert json.loads(r.get_data()) == {"user": "Administrator"}
+
+
+def test_hook_without_credentials_gives_401(guest):
+	r = _spied_call(hooked, "/guest-hooked/private")
+	assert r.status_code == 401
+	assert json.loads(r.get_data())["error_code"] == "unauthenticated"
+	assert not SpyStream.touched
+
+
+def test_hook_with_a_bad_credential_gives_the_hooks_own_error(guest):
+	r = _spied_call(hooked, "/guest-hooked/private", headers={"X-App-Token": "forged"})
+	assert r.status_code == 401
+	assert json.loads(r.get_data()) == {
+		"success": False,
+		"message": "Bad token",
+		"error_code": "invalid_token",
+		"data": None,
+	}
+	assert not SpyStream.touched  # the hook ran before the body was read
+
+
+def test_hook_runs_before_the_body_is_read(guest):
+	order = []
+
+	def spy_hook(request):
+		order.append(("hook", SpyStream.touched))
+		frappe.set_user("Administrator")
+
+	spied = FrappeAPI(title="guest-hook-order", fastapi_path_format=True, authenticate=spy_hook)
+
+	@spied.post("/guest-hook-order/x")
+	def x(file: UploadFile = File(...)) -> dict:
+		return {}
+
+	r = _spied_call(spied, "/guest-hook-order/x")
+	assert r.status_code == 200, r.get_data()
+	assert order == [("hook", False)]
+	assert SpyStream.touched  # read afterwards, by the route
+
+
+@pytest.mark.parametrize(("headers", "user"), [({}, "Guest"), ({"X-App-Token": "good-token"}, "Administrator")])
+def test_allow_guest_route_works_with_and_without_credentials(guest, headers, user):
+	r = call_route(hooked, "/guest-hooked/public", headers=headers)
+	assert r.status_code == 200, r.get_data()
+	assert json.loads(r.get_data()) == {"user": user}
+
+
+def test_a_hooked_user_does_not_leak_into_the_next_request(guest):
+	SEEN_USERS.clear()
+	r = call_route(hooked, "/guest-hooked/private", "POST", {"file": _file()}, headers={"X-App-Token": "good-token"})
+	assert r.status_code == 200
+	assert frappe.session.user == "Guest"  # restored when the route returned
+	r = call_route(hooked, "/guest-hooked/private", "POST", {"file": _file()})
+	assert r.status_code == 401
+	assert SEEN_USERS == ["Administrator"]
+	assert frappe.session.user == "Guest"

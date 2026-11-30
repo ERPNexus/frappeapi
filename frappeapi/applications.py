@@ -45,6 +45,9 @@ class FrappeAPI:
 		# Feature flag for OpenAPI path style
 		fastapi_path_format: bool = False,
 		contract_app: Optional[str] = None,
+		# Runs on every route before the Guest check: resolve the app's own credentials (a token
+		# header) and frappe.set_user() the caller. Return None; raise to refuse.
+		authenticate: Optional[Callable[[WerkzeugRequest], None]] = None,
 	):
 		self.title = title
 		self.summary = summary
@@ -82,6 +85,7 @@ class FrappeAPI:
 			fastapi_path_format=self.fastapi_path_format,
 		)
 		self.router.contract_app = contract_app
+		self.router.authenticate = authenticate
 		from frappeapi import errors
 
 		# Every app: frappeapi's helpers raise ApiError subclasses (resolved by MRO in the route).
