@@ -8,7 +8,7 @@ from typing import List, Optional
 
 import frappe
 import pytest
-from conftest import call_route, release  # pytest puts tests/ on sys.path (no __init__.py)
+from conftest import call_route, release, wsgi_route  # pytest puts tests/ on sys.path (no __init__.py)
 from fastapi import File, Form, UploadFile
 from werkzeug.wrappers import Response as WerkzeugResponse
 
@@ -59,13 +59,24 @@ def fails(file: UploadFile = File(...)) -> dict:
 	raise ValueError("boom")
 
 
+HANDED = []  # the real streams a returned Response took (request.files then holds stand-ins)
+
+
 @app.post("/uploads/echo")
 def echo(file: UploadFile = File(...)) -> WerkzeugResponse:
+	HANDED[:] = [file.file]
 	return WerkzeugResponse(file.file, mimetype="application/octet-stream")  # read when the body is sent
+
+
+@app.post("/uploads/echo-passthrough")
+def echo_passthrough(file: UploadFile = File(...)) -> WerkzeugResponse:
+	HANDED[:] = [file.file]
+	return WerkzeugResponse(file.file, mimetype="application/octet-stream", direct_passthrough=True)
 
 
 @app.post("/uploads/ack")
 def ack(file: UploadFile = File(...)) -> Response:
+	HANDED[:] = [file.file]
 	return Response(content=b"ok")
 
 
@@ -165,15 +176,33 @@ def test_a_returned_response_can_stream_the_upload():
 	r = call_route(app, "/uploads/echo", "POST", {"file": _file(b"streamed")})
 	assert r.get_data() == b"streamed"
 	r.close()
-	assert _stored()[0].stream.closed
+	assert HANDED[0].closed
 
 
 def test_a_returned_response_closes_the_uploads():
 	r = call_route(app, "/uploads/ack", "POST", {"file": _file()})
 	assert r.get_data() == b"ok"
-	assert not _stored()[0].stream.closed
+	assert not HANDED[0].closed
 	r.close()
-	assert _stored()[0].stream.closed
+	assert HANDED[0].closed
+
+
+@pytest.mark.parametrize("size", [5, 700_000])  # in memory, and rolled over to a temp file
+@pytest.mark.parametrize("path", ["/uploads/echo", "/uploads/echo-passthrough"])
+def test_a_returned_response_streams_the_upload_through_the_wsgi_wrapper(path, size):
+	"""werkzeug's Request.application closes request.files when Frappe's app returns, before
+	the server sends the body: the upload must still stream, and close once it was sent."""
+	body = b"z" * size
+	status, _headers, sent = wsgi_route(app, path, data={"file": _file(body, "a.bin")})
+	assert status.startswith("200"), sent[:300]
+	assert sent == body
+	assert HANDED[0].closed
+
+
+def test_uploads_close_through_the_wsgi_wrapper():
+	status, _headers, sent = wsgi_route(app, "/uploads/one", data={"file": _file()})
+	assert status.startswith("200"), sent
+	assert json.loads(sent)["body"] == "hello"
 
 
 def test_repeated_form_fields():

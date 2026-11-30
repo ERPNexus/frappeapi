@@ -65,6 +65,7 @@ from werkzeug.wrappers import (
 	Request as WerkzeugRequest,
 	Response as WerkzeugResponse,
 )
+from werkzeug.wsgi import ClosingIterator
 
 from frappeapi.exception_handler import (
 	http_exception_handler,
@@ -380,7 +381,8 @@ def _form_data(request: WerkzeugRequest, uploads: ExitStack) -> FormData:
 		raise RuntimeError("The `python-multipart` library must be installed to use form parsing.")
 	items: List[Tuple[str, Union[str, StarletteUploadFile]]] = list(request.form.items(multi=True))
 	for name, storage in request.files.items(multi=True):
-		uploads.callback(storage.close)  # registered first, so nothing below can leave it open
+		# The stream itself, not storage.close: a returned Response detaches it from the storage.
+		uploads.callback(storage.stream.close)  # registered first, so nothing below can leave it open
 		upload = UploadFile(
 			file=storage.stream,
 			size=_stream_size(storage.stream),
@@ -391,6 +393,23 @@ def _form_data(request: WerkzeugRequest, uploads: ExitStack) -> FormData:
 		)
 		items.append((name, upload))
 	return FormData(items)
+
+
+def _hand_over_uploads(request: WerkzeugRequest, body: Any, response: WerkzeugResponse, uploads: ExitStack) -> None:
+	"""A returned Response may still read an upload (a streamed body): the files close with the
+	response, after it was sent. werkzeug's Request.application (Frappe's WSGI wrapper) closes every
+	request.files entry as soon as the app returns, before the server iterates the body, so the
+	route's streams are detached from their FileStorage first: werkzeug then closes a stand-in."""
+	stack = uploads.pop_all()
+	if isinstance(body, FormData):
+		handed = {id(v.file) for _k, v in body.multi_items() if isinstance(v, StarletteUploadFile)}
+		for _name, storage in request.files.items(multi=True):
+			if id(storage.stream) in handed:
+				storage.stream = io.BytesIO()
+	response.call_on_close(stack.close)
+	if response.direct_passthrough:
+		# werkzeug hands a passthrough body to the server as it is and never calls response.close().
+		response.response = ClosingIterator(response.response, stack.close)
 
 
 def _stream_size(stream) -> Optional[int]:
@@ -702,8 +721,7 @@ class APIRoute(FastAPIRoute):
 					raise RequestValidationError(solved_result.errors, body=body_for_error)
 				raw_response = self.endpoint(**solved_result.values)
 				if isinstance(raw_response, WerkzeugResponse):
-					# Its body may still read an upload (a stream): the files close with the response.
-					raw_response.call_on_close(uploads.pop_all().close)
+					_hand_over_uploads(request, body, raw_response, uploads)
 					return raw_response
 				return self._serialize(raw_response, solved_result.response)
 			except Exception as exc:
