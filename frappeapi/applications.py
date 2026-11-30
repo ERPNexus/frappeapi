@@ -45,8 +45,9 @@ class FrappeAPI:
 		# Feature flag for OpenAPI path style
 		fastapi_path_format: bool = False,
 		contract_app: Optional[str] = None,
-		# Runs on every route before the Guest check: resolve the app's own credentials (a token
-		# header) and frappe.set_user() the caller. Return None; raise to refuse.
+		# Called as authenticate(request) on every route, before the Guest check: when the app's own
+		# credential (a token header) is present, frappe.set_user() the caller; otherwise return.
+		# Raise an errors.ApiError (or an exception the app handles) to refuse.
 		authenticate: Optional[Callable[[WerkzeugRequest], None]] = None,
 	):
 		self.title = title
@@ -201,7 +202,7 @@ class FrappeAPI:
 		# Frappe parameters
 		allow_guest: bool = False,
 		xss_safe: bool = False,
-		# Refuse a request body larger than this many bytes (413), before it is parsed.
+		# Refuse a request body larger than this many bytes (413) before frappeapi parses it.
 		max_upload_size: Optional[int] = None,
 	):
 		return self._dual(
@@ -234,7 +235,7 @@ class FrappeAPI:
 		# Frappe parameters
 		allow_guest: bool = False,
 		xss_safe: bool = False,
-		# Refuse a request body larger than this many bytes (413), before it is parsed.
+		# Refuse a request body larger than this many bytes (413) before frappeapi parses it.
 		max_upload_size: Optional[int] = None,
 	):
 		return self._dual(
@@ -267,7 +268,7 @@ class FrappeAPI:
 		# Frappe parameters
 		allow_guest: bool = False,
 		xss_safe: bool = False,
-		# Refuse a request body larger than this many bytes (413), before it is parsed.
+		# Refuse a request body larger than this many bytes (413) before frappeapi parses it.
 		max_upload_size: Optional[int] = None,
 	):
 		return self._dual(
@@ -300,7 +301,7 @@ class FrappeAPI:
 		# Frappe parameters
 		allow_guest: bool = False,
 		xss_safe: bool = False,
-		# Refuse a request body larger than this many bytes (413), before it is parsed.
+		# Refuse a request body larger than this many bytes (413) before frappeapi parses it.
 		max_upload_size: Optional[int] = None,
 	):
 		return self._dual(
@@ -333,7 +334,7 @@ class FrappeAPI:
 		# Frappe parameters
 		allow_guest: bool = False,
 		xss_safe: bool = False,
-		# Refuse a request body larger than this many bytes (413), before it is parsed.
+		# Refuse a request body larger than this many bytes (413) before frappeapi parses it.
 		max_upload_size: Optional[int] = None,
 	):
 		return self._dual(
@@ -366,7 +367,7 @@ class FrappeAPI:
 		# Frappe parameters
 		allow_guest: bool = False,
 		xss_safe: bool = False,
-		# Refuse a request body larger than this many bytes (413), before it is parsed.
+		# Refuse a request body larger than this many bytes (413) before frappeapi parses it.
 		max_upload_size: Optional[int] = None,
 	):
 		return self._dual(
@@ -399,7 +400,7 @@ class FrappeAPI:
 		# Frappe parameters
 		allow_guest: bool = False,
 		xss_safe: bool = False,
-		# Refuse a request body larger than this many bytes (413), before it is parsed.
+		# Refuse a request body larger than this many bytes (413) before frappeapi parses it.
 		max_upload_size: Optional[int] = None,
 	):
 		return self._dual(

@@ -1,6 +1,8 @@
 # tests/test_guest.py
 """allow_guest is enforced (0.6.3): a Guest session gets 401 in the envelope on every route
-without allow_guest=True, FastAPI-style and dotted alike, before the body is read."""
+without allow_guest=True, FastAPI-style and dotted alike, before frappeapi parses the body.
+Frappe's make_form_dict has buffered the body before frappeapi runs; these tests build a request
+frappeapi sees first, so they prove frappeapi's own order only."""
 
 import io
 import json
@@ -75,7 +77,7 @@ def _file():
 	return (io.BytesIO(b"hello"), "a.csv", "text/csv")
 
 
-def test_guest_is_refused_on_a_default_route_before_the_body_is_read(guest):
+def test_guest_is_refused_on_a_default_route_before_frappeapi_parses_the_body(guest):
 	CALLS.clear()
 	r = _spied_call(app, "/guest/private")
 	assert r.status_code == 401
@@ -85,7 +87,7 @@ def test_guest_is_refused_on_a_default_route_before_the_body_is_read(guest):
 		"error_code": "unauthenticated",
 		"data": None,
 	}
-	assert not SpyStream.touched  # the body was never read
+	assert not SpyStream.touched  # frappeapi never read the body
 	assert "form" not in frappe.local.request.__dict__
 	assert "files" not in frappe.local.request.__dict__
 	assert CALLS == []
@@ -269,10 +271,10 @@ def test_hook_with_a_bad_credential_gives_the_hooks_own_error(guest):
 		"error_code": "invalid_token",
 		"data": None,
 	}
-	assert not SpyStream.touched  # the hook ran before the body was read
+	assert not SpyStream.touched  # the hook ran before frappeapi read the body
 
 
-def test_hook_runs_before_the_body_is_read(guest):
+def test_hook_runs_before_frappeapi_parses_the_body(guest):
 	order = []
 
 	def spy_hook(request):
@@ -361,12 +363,15 @@ def _state():
 @pytest.mark.parametrize("token", [None, "good-token", "raise"])
 def test_the_hook_restores_a_cookie_session_exactly(cookie_session, token):
 	session, user, sid, data, data_copy = _state()
-	assert user == "Administrator" and sid == cookie_session.sid and data_copy
+	assert user == "Administrator"
+	assert sid == cookie_session.sid
+	assert data_copy
 	headers = {"X-App-Token": token} if token else {}
 	call_route(resetting, "/guest-resetting/whoami", headers=headers)
 	assert frappe.local.session is session
 	assert (frappe.session.user, frappe.session.sid) == ("Administrator", cookie_session.sid)
-	assert frappe.session.data is data and dict(frappe.session.data) == data_copy
+	assert frappe.session.data is data
+	assert dict(frappe.session.data) == data_copy
 	assert cookie_session.data is frappe.local.session  # Session.update() writes this object
 
 
@@ -374,7 +379,9 @@ def test_a_route_error_after_the_hook_restores_the_session(cookie_session):
 	session, _user, sid, data, _copy = _state()
 	r = call_route(resetting, "/guest-resetting/boom", headers={"X-App-Token": "good-token"})
 	assert r.status_code == 500
-	assert frappe.local.session is session and frappe.session.sid == sid and frappe.session.data is data
+	assert frappe.local.session is session
+	assert frappe.session.sid == sid
+	assert frappe.session.data is data
 
 
 def test_a_hook_error_after_set_user_is_rendered_and_restored(guest):

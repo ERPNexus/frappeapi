@@ -619,9 +619,9 @@ class APIRoute(FastAPIRoute):
 		fastapi_path_format_flag: bool = False,
 		# The FastAPI-style path template provided by the user, e.g., "/items/{item_id}"
 		user_defined_fastapi_path_segment: Optional[str] = None,
-		# False: a Guest session gets 401 before the body is read.
+		# False: a Guest session gets 401 before frappeapi parses or validates the body.
 		allow_guest: bool = False,
-		# Bytes; a larger request body gets 413 before it is parsed. None: Frappe's cap only.
+		# Bytes; a larger request body gets 413 before frappeapi parses it. None: Frappe's cap only.
 		max_upload_size: Optional[int] = None,
 	):
 		self.endpoint = endpoint
@@ -823,7 +823,8 @@ class APIRoute(FastAPIRoute):
 			)
 
 	def _refuse_guest(self) -> None:
-		"""allow_guest=False: a Guest gets 401 before anything reads the body. Runs inside
+		"""allow_guest=False: a Guest gets 401 before frappeapi parses or validates the body (Frappe's
+		make_form_dict has already buffered and parsed it; only the proxy and max_file_size stop that). Runs inside
 		contract.run, so an outdated client gets its 426 first, and the 401 carries the contract
 		headers. No session at all counts as Guest."""
 		if self.allow_guest:
@@ -1048,7 +1049,7 @@ class APIRouter:
 		# Frappe parameters
 		allow_guest: bool = False,
 		xss_safe: bool = False,
-		# Refuse a request body larger than this many bytes (413), before it is parsed.
+		# Refuse a request body larger than this many bytes (413) before frappeapi parses it.
 		max_upload_size: Optional[int] = None,
 	):
 		def decorator(func: Callable):
@@ -1102,7 +1103,7 @@ class APIRouter:
 		# Frappe parameters
 		allow_guest: bool = False,
 		xss_safe: bool = False,
-		# Refuse a request body larger than this many bytes (413), before it is parsed.
+		# Refuse a request body larger than this many bytes (413) before frappeapi parses it.
 		max_upload_size: Optional[int] = None,
 	):
 		return self.api_route(
@@ -1134,7 +1135,7 @@ class APIRouter:
 		# Frappe parameters
 		allow_guest: bool = False,
 		xss_safe: bool = False,
-		# Refuse a request body larger than this many bytes (413), before it is parsed.
+		# Refuse a request body larger than this many bytes (413) before frappeapi parses it.
 		max_upload_size: Optional[int] = None,
 	):
 		return self.api_route(
@@ -1166,7 +1167,7 @@ class APIRouter:
 		# Frappe parameters
 		allow_guest: bool = False,
 		xss_safe: bool = False,
-		# Refuse a request body larger than this many bytes (413), before it is parsed.
+		# Refuse a request body larger than this many bytes (413) before frappeapi parses it.
 		max_upload_size: Optional[int] = None,
 	):
 		return self.api_route(
@@ -1198,7 +1199,7 @@ class APIRouter:
 		# Frappe parameters
 		allow_guest: bool = False,
 		xss_safe: bool = False,
-		# Refuse a request body larger than this many bytes (413), before it is parsed.
+		# Refuse a request body larger than this many bytes (413) before frappeapi parses it.
 		max_upload_size: Optional[int] = None,
 	):
 		return self.api_route(
@@ -1230,7 +1231,7 @@ class APIRouter:
 		# Frappe parameters
 		allow_guest: bool = False,
 		xss_safe: bool = False,
-		# Refuse a request body larger than this many bytes (413), before it is parsed.
+		# Refuse a request body larger than this many bytes (413) before frappeapi parses it.
 		max_upload_size: Optional[int] = None,
 	):
 		return self.api_route(
@@ -1262,7 +1263,7 @@ class APIRouter:
 		# Frappe parameters
 		allow_guest: bool = False,
 		xss_safe: bool = False,
-		# Refuse a request body larger than this many bytes (413), before it is parsed.
+		# Refuse a request body larger than this many bytes (413) before frappeapi parses it.
 		max_upload_size: Optional[int] = None,
 	):
 		return self.api_route(
@@ -1294,7 +1295,7 @@ class APIRouter:
 		# Frappe parameters
 		allow_guest: bool = False,
 		xss_safe: bool = False,
-		# Refuse a request body larger than this many bytes (413), before it is parsed.
+		# Refuse a request body larger than this many bytes (413) before frappeapi parses it.
 		max_upload_size: Optional[int] = None,
 	):
 		return self.api_route(
