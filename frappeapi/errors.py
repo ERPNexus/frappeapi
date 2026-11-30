@@ -113,6 +113,13 @@ class Unauthenticated(ApiError):
 	code, status = "unauthenticated", 401
 
 
+class PayloadTooLarge(ApiError):
+	"""A body over a route's max_upload_size, or a chunked body cut at Frappe's cap (0.6.3).
+	Not a core code: apps (Modar) already register payload_too_large (413) as their own."""
+
+	code, status = "payload_too_large", 413
+
+
 def envelope(code: str, message: str, status: int, data=None) -> JSONResponse:
 	return JSONResponse(
 		content={"success": False, "message": message, "error_code": code, "data": data}, status_code=status

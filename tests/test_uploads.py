@@ -338,3 +338,75 @@ def test_the_validation_error_never_reads_the_upload():
 	assert SEEN["position"] == 0  # nothing iterated the upload to build the error
 	assert SEEN["errors"][0]["input"] == {"filename": "a.csv", "content_type": "text/csv", "size": 2000}
 	assert not any(isinstance(v, UploadFile) for _k, v in SEEN["body"].multi_items())
+
+
+# --- size: a route's max_upload_size, and a chunked body werkzeug cut at the cap (study I2, M2) ---
+
+
+@app.post("/uploads/small", max_upload_size=1000)
+def small(file: UploadFile = File(...)) -> dict:
+	return {"size": file.size}
+
+
+def _envelope(r):
+	return json.loads(r.get_data())
+
+
+def test_max_upload_size_refuses_a_larger_body_with_413():
+	r = call_route(app, "/uploads/small", "POST", {"file": _file(b"x" * 2000)})
+	assert r.status_code == 413
+	assert _envelope(r) == {
+		"success": False,
+		"message": "The request is too large",
+		"error_code": "payload_too_large",
+		"data": None,
+	}
+
+
+def test_max_upload_size_accepts_a_smaller_body():
+	r = call_route(app, "/uploads/small", "POST", {"file": _file(b"x" * 100)})
+	assert r.status_code == 200, r.get_data()
+	assert _envelope(r) == {"size": 100}
+
+
+def test_a_guest_gets_401_before_the_size_check(guest):
+	r = call_route(app, "/uploads/small", "POST", {"file": _file(b"x" * 2000)})
+	assert r.status_code == 401
+
+
+def _chunked(route_path, body, cap):
+	"""A Transfer-Encoding: chunked request (no Content-Length) under Frappe's max_content_length."""
+	from werkzeug.test import EnvironBuilder
+	from werkzeug.wrappers import Request
+
+	route = next(r for r in app.router.routes if r.user_defined_fastapi_path_segment == route_path)
+	env = EnvironBuilder(path="/api" + route_path, method="POST").get_environ()
+	env.pop("CONTENT_LENGTH", None)
+	env.update(
+		CONTENT_TYPE="multipart/form-data; boundary=B",
+		HTTP_TRANSFER_ENCODING="chunked",
+		**{"wsgi.input": io.BytesIO(body), "wsgi.input_terminated": True},
+	)
+	frappe.local.request = request = Request(env)
+	request.max_content_length = cap  # frappe.app.init_request: site max_file_size or 25 MB
+	request.path_params = {}
+	frappe.local.form_dict = frappe._dict()
+	request.get_data()  # frappe.app.make_form_dict
+	request.form
+	return route.handle_request()
+
+
+def _multipart(content):
+	return b'--B\r\nContent-Disposition: form-data; name="file"; filename="a.bin"\r\n\r\n' + content + b"\r\n--B--\r\n"
+
+
+def test_a_chunked_body_cut_at_the_cap_is_413_not_field_required():
+	r = _chunked("/uploads/one", _multipart(b"0" * 5000), cap=1000)
+	assert r.status_code == 413, r.get_data()
+	assert _envelope(r)["error_code"] == "payload_too_large"
+
+
+def test_a_chunked_body_under_the_cap_is_read():
+	r = _chunked("/uploads/one", _multipart(b"0" * 100), cap=100_000)
+	assert r.status_code == 200, r.get_data()
+	assert _envelope(r)["size"] == 100

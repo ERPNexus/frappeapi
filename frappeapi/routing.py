@@ -546,9 +546,12 @@ class APIRoute(FastAPIRoute):
 		user_defined_fastapi_path_segment: Optional[str] = None,
 		# False: a Guest session gets 401 before the body is read.
 		allow_guest: bool = False,
+		# Bytes; a larger request body gets 413 before it is parsed. None: Frappe's cap only.
+		max_upload_size: Optional[int] = None,
 	):
 		self.endpoint = endpoint
 		self.allow_guest = allow_guest
+		self.max_upload_size = max_upload_size
 		self.fastapi_path_format_flag = fastapi_path_format_flag
 		self.user_defined_fastapi_path_segment = user_defined_fastapi_path_segment
 
@@ -747,6 +750,22 @@ class APIRoute(FastAPIRoute):
 
 			raise Unauthenticated(_("Authentication required"))
 
+	def _refuse_too_large(self, request: WerkzeugRequest) -> None:
+		"""413 for a body over the route's max_upload_size, and for a chunked body werkzeug cut at
+		Frappe's max_content_length (it truncates silently; the form would then look empty)."""
+		if not self.body_field and self.max_upload_size is None:
+			return
+		size, cap = request.content_length, request.max_content_length
+		if size is None:  # no Content-Length (Transfer-Encoding: chunked): Frappe already read it
+			size = len(request.get_data())
+			if cap is not None and size >= cap:
+				size = cap + 1  # werkzeug stopped reading at the cap; a body of exactly the cap looks the same
+		over_cap = cap is not None and size > cap
+		if over_cap or (self.max_upload_size is not None and size > self.max_upload_size):
+			from frappeapi.errors import PayloadTooLarge
+
+			raise PayloadTooLarge(_("The request is too large"))
+
 	def _parse_body(self, request: WerkzeugRequest, uploads: ExitStack) -> Tuple[Any, Any]:
 		"""(body to validate, body to report in a RequestValidationError). Raises HTTPException(400)
 		for a body that cannot be read."""
@@ -769,6 +788,7 @@ class APIRoute(FastAPIRoute):
 		with ExitStack() as exit_stack_validation:
 			try:
 				self._refuse_guest()
+				self._refuse_too_large(request)
 				body, body_for_error = self._parse_body(request, uploads)
 				solved_result = parse_and_validate_request(
 					request=request,
@@ -939,6 +959,8 @@ class APIRouter:
 		# Frappe parameters
 		allow_guest: bool = False,
 		xss_safe: bool = False,
+		# Refuse a request body larger than this many bytes (413), before it is parsed.
+		max_upload_size: Optional[int] = None,
 	):
 		def decorator(func: Callable):
 			# Register the route
@@ -958,6 +980,7 @@ class APIRouter:
 				fastapi_path_format_flag=self.fastapi_path_format,
 				user_defined_fastapi_path_segment=path,
 				allow_guest=allow_guest,
+				max_upload_size=max_upload_size,
 			)
 			route.contract_app = self.contract_app
 			self.routes.append(route)
@@ -987,6 +1010,8 @@ class APIRouter:
 		# Frappe parameters
 		allow_guest: bool = False,
 		xss_safe: bool = False,
+		# Refuse a request body larger than this many bytes (413), before it is parsed.
+		max_upload_size: Optional[int] = None,
 	):
 		return self.api_route(
 			path=path,
@@ -1000,6 +1025,7 @@ class APIRouter:
 			response_class=response_class,
 			allow_guest=allow_guest,
 			xss_safe=xss_safe,
+			max_upload_size=max_upload_size,
 		)
 
 	def post(
@@ -1016,6 +1042,8 @@ class APIRouter:
 		# Frappe parameters
 		allow_guest: bool = False,
 		xss_safe: bool = False,
+		# Refuse a request body larger than this many bytes (413), before it is parsed.
+		max_upload_size: Optional[int] = None,
 	):
 		return self.api_route(
 			path=path,
@@ -1029,6 +1057,7 @@ class APIRouter:
 			response_class=response_class,
 			allow_guest=allow_guest,
 			xss_safe=xss_safe,
+			max_upload_size=max_upload_size,
 		)
 
 	def put(
@@ -1045,6 +1074,8 @@ class APIRouter:
 		# Frappe parameters
 		allow_guest: bool = False,
 		xss_safe: bool = False,
+		# Refuse a request body larger than this many bytes (413), before it is parsed.
+		max_upload_size: Optional[int] = None,
 	):
 		return self.api_route(
 			path=path,
@@ -1058,6 +1089,7 @@ class APIRouter:
 			response_class=response_class,
 			allow_guest=allow_guest,
 			xss_safe=xss_safe,
+			max_upload_size=max_upload_size,
 		)
 
 	def delete(
@@ -1074,6 +1106,8 @@ class APIRouter:
 		# Frappe parameters
 		allow_guest: bool = False,
 		xss_safe: bool = False,
+		# Refuse a request body larger than this many bytes (413), before it is parsed.
+		max_upload_size: Optional[int] = None,
 	):
 		return self.api_route(
 			path=path,
@@ -1087,6 +1121,7 @@ class APIRouter:
 			response_class=response_class,
 			allow_guest=allow_guest,
 			xss_safe=xss_safe,
+			max_upload_size=max_upload_size,
 		)
 
 	def patch(
@@ -1103,6 +1138,8 @@ class APIRouter:
 		# Frappe parameters
 		allow_guest: bool = False,
 		xss_safe: bool = False,
+		# Refuse a request body larger than this many bytes (413), before it is parsed.
+		max_upload_size: Optional[int] = None,
 	):
 		return self.api_route(
 			path=path,
@@ -1116,6 +1153,7 @@ class APIRouter:
 			response_class=response_class,
 			allow_guest=allow_guest,
 			xss_safe=xss_safe,
+			max_upload_size=max_upload_size,
 		)
 
 	def options(
@@ -1132,6 +1170,8 @@ class APIRouter:
 		# Frappe parameters
 		allow_guest: bool = False,
 		xss_safe: bool = False,
+		# Refuse a request body larger than this many bytes (413), before it is parsed.
+		max_upload_size: Optional[int] = None,
 	):
 		return self.api_route(
 			path=path,
@@ -1145,6 +1185,7 @@ class APIRouter:
 			response_class=response_class,
 			allow_guest=allow_guest,
 			xss_safe=xss_safe,
+			max_upload_size=max_upload_size,
 		)
 
 	def head(
@@ -1161,6 +1202,8 @@ class APIRouter:
 		# Frappe parameters
 		allow_guest: bool = False,
 		xss_safe: bool = False,
+		# Refuse a request body larger than this many bytes (413), before it is parsed.
+		max_upload_size: Optional[int] = None,
 	):
 		return self.api_route(
 			path=path,
@@ -1174,4 +1217,5 @@ class APIRouter:
 			response_class=response_class,
 			allow_guest=allow_guest,
 			xss_safe=xss_safe,
+			max_upload_size=max_upload_size,
 		)
